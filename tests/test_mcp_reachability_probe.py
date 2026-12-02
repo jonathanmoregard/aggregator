@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -30,6 +31,34 @@ if mode == "grandchild":
     with open(sys.argv[2], "w") as fh:
         fh.write(str(child.pid))
     time.sleep(600)
+if mode in ("child-ignores-term", "orphan-ignores-term"):
+    subprocess.Popen([sys.executable, "-c",
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "time.sleep(600)\n", sys.argv[2]])
+    if mode == "orphan-ignores-term":
+        sys.exit(0)
+    time.sleep(600)
+if mode == "slow-clean-exit":
+    def on_term(*_):
+        time.sleep(0.2)
+        open(sys.argv[2], "w").write("clean")
+        sys.exit(0)
+    import signal
+    signal.signal(signal.SIGTERM, on_term)
+    time.sleep(600)
+if mode == "stdout-flood-lines":
+    while True:
+        os.write(1, b"x" * 65535 + b"\n")
+if mode == "stdout-flood-raw":
+    while True:
+        os.write(1, b"x" * 65536)
+if mode == "stderr-flood":
+    for _ in range(1024):
+        os.write(2, b"e" * 65536)
+    with open(sys.argv[2], "w") as fh:
+        fh.write(str(os.fstat(2).st_size))
 if mode == "needs-env" and (os.environ.get("STUB_TOKEN") != "t0k" or sys.argv[2:] != ["--flag"]):
     sys.exit(4)
 
@@ -46,6 +75,13 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603,
                   "message": "Client failed to connect: All connection attempts failed"}})
             continue
+        if mode == "init-result-list":
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": ["not", "an", "object"]})
+            continue
+        if mode == "deep-json":
+            sys.stdout.write('{"jsonrpc": "2.0", "id": 1, "result": ' + "[" * 100000 + "]" * 100000 + "}\n")
+            sys.stdout.flush()
+            continue
         if mode == "notify-first":
             sys.stdout.write("not json at all\n")
             send({"jsonrpc": "2.0", "method": "notifications/message",
@@ -54,8 +90,12 @@ for line in sys.stdin:
             "protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}},
             "serverInfo": {"name": "stub", "version": "0"}}})
     elif msg["method"] == "tools/list":
-        tools = [] if mode == "no-search-tool" else TOOLS
-        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": tools}})
+        result = {"tools": [] if mode == "no-search-tool" else TOOLS}
+        if mode == "tools-result-list":
+            result = TOOLS
+        if mode == "tools-not-list":
+            result = {"tools": 5}
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
 '''
 
 _TIMEOUT_S = 2.0
@@ -83,30 +123,31 @@ def test_a_server_that_completes_the_handshake_is_reachable(stub):
 
 def test_an_initialize_error_is_unreachable_and_quoted(stub):
     answer = _check(stub("init-error"))
-    assert not answer.reachable
+    assert answer.reachable is False
     assert "All connection attempts failed" in answer.detail
 
 
 def test_a_tool_list_without_the_search_tool_is_unreachable(stub):
     # FastMCP's proxy answers tools/list with [] when its backend is gone.
     answer = _check(stub("no-search-tool"))
-    assert not answer.reachable
+    assert answer.reachable is False
     assert mcp_probe.SEARCH_TOOL in answer.detail
 
 
 def test_a_server_that_exits_is_unreachable_and_quotes_its_stderr(stub):
     start = time.monotonic()
     answer = _check(stub("exit"))
-    assert not answer.reachable
+    assert answer.reachable is False
     assert "libfoo.so.1" in answer.detail
     assert time.monotonic() - start < _TIMEOUT_S
 
 
-def test_a_silent_server_is_unreachable_within_the_bound(stub):
+def test_a_silent_server_is_undetermined_within_the_bound(stub):
+    # A cold, loaded host measured 4.0 s to a live answer, so silence is not proof of an outage.
     start = time.monotonic()
     answer = _check(stub("silent"))
     elapsed = time.monotonic() - start
-    assert not answer.reachable
+    assert answer.reachable is None
     assert str(_TIMEOUT_S) in answer.detail
     assert elapsed < _TIMEOUT_S + 1.5
 
@@ -115,7 +156,10 @@ def test_nothing_the_server_started_outlives_the_probe(stub, tmp_path):
     pid_file = tmp_path / "grandchild.pid"
     answer = _check(stub("grandchild", str(pid_file)), timeout_s=5.0)
     assert not answer.reachable
-    pid = int(pid_file.read_text())
+    _assert_gone(int(pid_file.read_text()))
+
+
+def _assert_gone(pid: int) -> None:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -125,7 +169,50 @@ def test_nothing_the_server_started_outlives_the_probe(stub, tmp_path):
         if state == "Z":
             return
         time.sleep(0.05)
-    pytest.fail(f"grandchild {pid} still running after the probe returned")
+    os.kill(pid, signal.SIGKILL)
+    pytest.fail(f"process {pid} still running after the probe returned")
+
+
+@pytest.mark.parametrize("mode", ["child-ignores-term", "orphan-ignores-term"])
+def test_a_child_that_ignores_sigterm_is_killed(stub, tmp_path, mode):
+    pid_file = tmp_path / "child.pid"
+    answer = _check(stub(mode, str(pid_file)), timeout_s=1.5)
+    assert not answer.reachable
+    _assert_gone(int(pid_file.read_text()))
+
+
+def test_a_server_gets_the_stop_grace_to_exit_on_sigterm(stub, tmp_path):
+    marker = tmp_path / "exited"
+    _check(stub("slow-clean-exit", str(marker)), timeout_s=1.0)
+    assert marker.read_text() == "clean"
+
+
+@pytest.mark.parametrize("mode", ["tools-result-list", "tools-not-list", "init-result-list"])
+def test_a_malformed_reply_is_unreachable(stub, mode):
+    answer = _check(stub(mode))
+    assert answer.reachable is False
+    assert "malformed" in answer.detail
+
+
+def test_a_reply_too_deeply_nested_to_parse_is_not_a_crash(stub):
+    answer = _check(stub("deep-json"), timeout_s=1.0)
+    assert not answer.reachable
+
+
+@pytest.mark.parametrize("mode", ["stdout-flood-lines", "stdout-flood-raw"])
+def test_a_server_flooding_stdout_is_cut_off_at_the_deadline(stub, mode):
+    start = time.monotonic()
+    answer = _check(stub(mode), timeout_s=1.0)
+    assert not answer.reachable
+    assert time.monotonic() - start < 2.5
+
+
+def test_server_stderr_is_drained_and_not_stored(stub, tmp_path):
+    report = tmp_path / "stderr-size"
+    answer = _check(stub("stderr-flood", str(report)), timeout_s=10.0)
+    assert answer.reachable, answer.detail
+    # A file grows with every byte the server writes; a drained pipe does not.
+    assert int(report.read_text()) < 1024 * 1024
 
 
 def test_noise_and_notifications_before_the_reply_are_skipped(stub):
@@ -149,7 +236,7 @@ def test_the_real_server_answers_the_probe(tmp_path):
 # --- folded into the schema probe's verdict ---------------------------------
 
 
-def _home_with_server(home: Path, entry: dict | None) -> Path:
+def _home_with_server(home: Path, entry: object) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     if entry is not None:
         doc = {"mcpServers": {"research-agent": {"command": "true"}, "aggregator": entry}}
@@ -157,17 +244,19 @@ def _home_with_server(home: Path, entry: dict | None) -> Path:
     return home
 
 
-def _run_cli(tmp_path: Path, entry: dict | None, *, cache: int = 6):
+def _run_cli(tmp_path: Path, entry: object, *, cache: int = 6, reader_override: bool = True):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
+    env.pop("AGGREGATOR_READER_DIR", None)
     env.update(
         {
             "HOME": str(_home_with_server(tmp_path / "home", entry)),
             "AGGREGATOR_CACHE_DB": str(_stamp_cache(tmp_path / "cache.db", cache)),
-            "AGGREGATOR_READER_DIR": str(_fake_tree(tmp_path / "reader", 6)),
             "AGGREGATOR_WRITER_BIN": str(_fake_writer(tmp_path / "writer", 6)),
         }
     )
+    if reader_override:
+        env["AGGREGATOR_READER_DIR"] = str(_fake_tree(tmp_path / "reader", 6))
     proc = subprocess.run(
         [sys.executable, sp.__file__, "--json"],
         capture_output=True,
@@ -220,6 +309,50 @@ def test_unreachable_outranks_dead_and_both_findings_survive(stub, tmp_path):
     assert proc.returncode == sp.EXIT_UNREACHABLE
 
 
+def test_cli_turns_a_malformed_reply_into_a_verdict_not_a_traceback(stub, tmp_path):
+    proc, doc = _run_cli(tmp_path, _entry(stub("tools-not-list")))
+    assert proc.returncode == sp.EXIT_UNREACHABLE, proc.stderr
+    assert doc["server_reachable"] is False
+
+
+def test_an_unparseable_config_is_not_reported_healthy(tmp_path):
+    home = _home_with_server(tmp_path / "home", None)
+    (home / ".claude.json").write_text("{not json", encoding="utf-8")
+    proc, doc = _run_cli(tmp_path, None)
+    assert proc.returncode == sp.EXIT_UNKNOWN, proc.stdout + proc.stderr
+    assert doc["state"] == sp.UNKNOWN
+    assert doc["server_reachable"] is None
+
+
+def test_an_unparseable_config_is_reported_once(tmp_path):
+    home = _home_with_server(tmp_path / "home", None)
+    (home / ".claude.json").write_text("{not json", encoding="utf-8")
+    proc, doc = _run_cli(tmp_path, None, reader_override=False)
+    assert [f["state"] for f in doc["findings"]] == [sp.UNKNOWN], doc["summary"]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"args": ["--flag"]},
+        {"command": "", "args": ["--flag"]},
+        {"command": 5, "args": ["--flag"]},
+        {"type": "stdio", "args": ["run", "--directory", "/srv/aggregator", "aggregator-mcp"]},
+        "not an object",
+    ],
+)
+def test_an_entry_claude_code_cannot_start_is_unreachable(tmp_path, entry):
+    proc, doc = _run_cli(tmp_path, entry)
+    assert proc.returncode == sp.EXIT_UNREACHABLE, proc.stdout + proc.stderr
+    assert doc["server_reachable"] is False
+
+
+def test_a_remote_transport_entry_is_not_live_checked(tmp_path):
+    proc, doc = _run_cli(tmp_path, {"type": "http", "url": "http://127.0.0.1:1/mcp"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert doc["server_reachable"] is None
+
+
 def test_the_console_script_main_runs_the_live_check(stub, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(_home_with_server(tmp_path / "home", _entry(stub("silent")))))
     monkeypatch.setenv("AGGREGATOR_CACHE_DB", str(_stamp_cache(tmp_path / "cache.db", 6)))
@@ -230,8 +363,11 @@ def test_the_console_script_main_runs_the_live_check(stub, tmp_path, monkeypatch
     code = sp.main(["--json"])
     elapsed = time.monotonic() - start
 
-    assert code == sp.EXIT_UNREACHABLE
-    assert json.loads(capsys.readouterr().out)["state"] == sp.UNREACHABLE
+    assert code == sp.EXIT_UNKNOWN
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["state"] == sp.UNKNOWN
+    assert doc["server_reachable"] is None
+    assert "gave no answer" in doc["summary"]
     # The SessionStart hook kills the probe at 5 s and loses the verdict.
     assert elapsed < 5.0
 

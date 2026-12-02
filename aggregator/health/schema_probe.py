@@ -101,9 +101,11 @@ STATES, AND WHY FOUR RATHER THAN A BOOLEAN
              needs NO reader at all — it is a two-quantity fact — so it is
              still reported when the reader is UNKNOWN.
 ``UNKNOWN``  some quantity could not be read.
-``UNREACHABLE`` the server ``mcpServers.aggregator`` starts did not complete
-             an MCP handshake offering the search tool (``mcp_probe.py``). Only
-             the CLI runs this check; the schema states above cannot see it.
+``UNREACHABLE`` the server ``mcpServers.aggregator`` starts definitely failed
+             an MCP handshake offering the search tool (``mcp_probe.py``): an
+             error reply, a crash, no search tool, or no command to start. No
+             answer before the deadline is ``UNKNOWN`` instead. Only the CLI
+             runs this check; the schema states above cannot see it.
 
 ``!=``, NOT ``<``, AND THAT IS THE READER'S OWN RULE. The gate in ``mcp.py``
 is ``version != SCHEMA_VERSION`` — ``_ensure_cache_ready``, which splits into
@@ -280,8 +282,9 @@ _WRAPPER_EXEC = re.compile(r"^\s*exec\s+(?:-a\s+\S+\s+)?[\"']?([^\"'\s]+)", re.M
 _MAX_WRAPPER_HOPS = 8
 
 # The SessionStart hook kills the probe at 5 s and then has no verdict to show;
-# this bound plus the server's stop grace stays under it. A warm handshake
-# through the production proxy measures 0.65-0.85 s.
+# this bound plus the server's stop grace stays under it. A handshake through
+# the production proxy measures 0.7-0.95 s warm but up to 4.0 s cold with every
+# core busy, so running out of this bound is UNKNOWN, never UNREACHABLE.
 LIVE_TIMEOUT_S = 3.5
 
 
@@ -965,6 +968,7 @@ def probe(
     writer_version = read_writer_version(writer_bin)
 
     findings: list[Finding] = []
+    unreadable_config_reported = False
     # One number for every remedy below. See ``_forward_target``: computed
     # pairwise against the reader alone, a three-way skew produced advice
     # that undid itself.
@@ -1011,6 +1015,7 @@ def probe(
                 )
             )
         elif entry is _CONFIG_UNREADABLE:
+            unreadable_config_reported = True
             findings.append(
                 Finding(
                     UNKNOWN,
@@ -1249,7 +1254,9 @@ def probe(
 
     server_reachable = None
     if live_timeout_s is not None:
-        server_reachable, finding = _liveness(env, live_timeout_s)
+        server_reachable, finding = _liveness(
+            env, live_timeout_s, unreadable_config_reported=unreadable_config_reported
+        )
         if finding is not None:
             findings.append(finding)
 
@@ -1280,25 +1287,77 @@ def _mcp_probe():
     return mcp_probe
 
 
-def _liveness(env: dict[str, str], timeout_s: float) -> tuple[bool | None, Finding | None]:
+def _liveness(
+    env: dict[str, str], timeout_s: float, *, unreadable_config_reported: bool
+) -> tuple[bool | None, Finding | None]:
     """Start the server the way Claude Code does: ``command`` + ``args``, ``env`` on top."""
     entry = _claude_mcp_entry(env)
-    command = entry.get("command") if isinstance(entry, dict) else None
-    if not isinstance(command, str) or not command:
-        # No server configured, or a config the schema half already reports on.
+    if entry is None or entry is _CONFIG_TOO_LARGE:
+        # Nothing configured; or a valid file whose remedy, AGGREGATOR_READER_DIR, skips it.
         return None, None
+    if entry is _CONFIG_UNREADABLE:
+        return None, None if unreadable_config_reported else _unreadable_config_finding(env)
+    if entry.get("type", "stdio") != "stdio":
+        # Nothing to start: Claude Code connects to a URL, and this check speaks stdio only.
+        return None, None
+    command = entry.get("command")
+    if not isinstance(command, str) or not command:
+        return False, _unstartable_finding(command)
+
     args = entry.get("args")
     extra = entry.get("env")
     argv = [command, *(str(a) for a in (args if isinstance(args, list) else []))]
     server_env = {**env, **{k: str(v) for k, v in (extra if isinstance(extra, dict) else {}).items()}}
-
     answer = _mcp_probe().check(argv, env=server_env, timeout_s=timeout_s)
     if answer.reachable:
         return True, None
-    return False, Finding(
+    if answer.reachable is None:
+        return None, _no_answer_in_time_finding(argv, answer.detail)
+    return False, _unreachable_finding(argv, answer.detail)
+
+
+def _unreadable_config_finding(env: dict[str, str]) -> Finding:
+    config = _claude_config_path(env)
+    return Finding(
+        UNKNOWN,
+        "whether the aggregator MCP server answers CANNOT BE CHECKED: "
+        f"{config} exists but could not be parsed, so which server Claude Code "
+        "starts is unknown.",
+        f"FIX: repair {config} — it must be valid JSON whose top-level "
+        "mcpServers.aggregator names the server's `command`.",
+    )
+
+
+def _unstartable_finding(command: object) -> Finding:
+    return Finding(
+        UNREACHABLE,
+        "AGGREGATOR MCP SERVER CANNOT BE STARTED: ~/.claude.json's "
+        f"mcpServers.aggregator has no usable `command` (found {command!r}), so "
+        "Claude Code has nothing to run and a session gets no "
+        "aggregator_search_memory tool.",
+        "FIX: set its `command` to the aggregator-mcp binary, or to `uv` for a "
+        "`run --directory <checkout> aggregator-mcp` entry.",
+    )
+
+
+def _no_answer_in_time_finding(argv: list[str], detail: str) -> Finding:
+    return Finding(
+        UNKNOWN,
+        "whether the aggregator MCP server answers is UNVERIFIED: started the "
+        "way ~/.claude.json's mcpServers.aggregator starts it "
+        f"({' '.join(argv)}), it {detail}. A cold or heavily loaded host can "
+        "be that slow, so this alone is not proof of an outage.",
+        "FIX: if it repeats on an idle machine, run that command by hand and "
+        "read its stderr; for the stdio bridge, also check "
+        "`systemctl --user status aggregator-mcp-backend`.",
+    )
+
+
+def _unreachable_finding(argv: list[str], detail: str) -> Finding:
+    return Finding(
         UNREACHABLE,
         "AGGREGATOR MCP SERVER IS UNREACHABLE: started the way ~/.claude.json's "
-        f"mcpServers.aggregator starts it ({' '.join(argv)}), it {answer.detail}. "
+        f"mcpServers.aggregator starts it ({' '.join(argv)}), it {detail}. "
         "A session gets no working aggregator_search_memory tool, whatever the "
         "schema stamps say.",
         "FIX: run that command by hand and read its stderr. When it is the "
@@ -1306,10 +1365,6 @@ def _liveness(env: dict[str, str], timeout_s: float) -> tuple[bool | None, Findi
         "to is down — `systemctl --user status aggregator-mcp-backend`. Sessions "
         "started while it was down need /mcp reconnect or a restart.",
     )
-
-
-# --- entry point ------------------------------------------------------------
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(

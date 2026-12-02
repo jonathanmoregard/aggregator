@@ -16,7 +16,6 @@ import os
 import selectors
 import signal
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass
 
@@ -29,11 +28,16 @@ _STDERR_TAIL_BYTES = 400
 
 @dataclass(frozen=True)
 class Answer:
-    reachable: bool
+    # None: no answer before the deadline, which a cold or loaded host can cause on its own.
+    reachable: bool | None
     detail: str
 
 
 class _NoAnswerError(Exception):
+    pass
+
+
+class _TimeoutError(_NoAnswerError):
     pass
 
 
@@ -43,8 +47,10 @@ class _Stdio:
         self._timeout_s = timeout_s
         self._deadline = time.monotonic() + timeout_s
         self._buffer = b""
+        self.stderr_tail = b""
         self._selector = selectors.DefaultSelector()
         self._selector.register(proc.stdout, selectors.EVENT_READ)
+        self._selector.register(proc.stderr, selectors.EVENT_READ)
 
     def send(self, message: dict) -> None:
         try:
@@ -62,33 +68,56 @@ class _Stdio:
                 if message is not None and message.get("id") == request_id:
                     return message
                 continue
-            self._buffer += self._read_chunk(method)
+            self._buffer += self._read_stdout(method)
 
-    def _read_chunk(self, method: str) -> bytes:
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0 or not self._selector.select(remaining):
-            raise _NoAnswerError(f"gave no answer to {method} within {self._timeout_s}s")
-        chunk = os.read(self._proc.stdout.fileno(), 65536)
+    def _read_stdout(self, method: str) -> bytes:
+        while True:
+            remaining = self._deadline - time.monotonic()
+            ready = self._selector.select(remaining) if remaining > 0 else []
+            if not ready:
+                raise _TimeoutError(f"gave no answer to {method} within {self._timeout_s}s")
+            for key, _ in ready:
+                if key.fileobj is self._proc.stderr:
+                    self._keep_stderr(os.read(self._proc.stderr.fileno(), 65536))
+                    continue
+                chunk = os.read(self._proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise _NoAnswerError(f"closed its stdout before answering {method}")
+                return chunk
+
+    def _keep_stderr(self, chunk: bytes) -> None:
         if not chunk:
-            raise _NoAnswerError(f"closed its stdout before answering {method}")
-        return chunk
+            self._selector.unregister(self._proc.stderr)
+        self.stderr_tail = (self.stderr_tail + chunk)[-_STDERR_TAIL_BYTES:]
+
+    def drain_stderr(self) -> None:
+        # Bounded: a process that left the group may still hold the pipe and keep writing.
+        os.set_blocking(self._proc.stderr.fileno(), False)
+        with contextlib.suppress(BlockingIOError):
+            for _ in range(16):
+                chunk = os.read(self._proc.stderr.fileno(), 65536)
+                if not chunk:
+                    break
+                self.stderr_tail = (self.stderr_tail + chunk)[-_STDERR_TAIL_BYTES:]
 
 
 def _parse(line: bytes) -> dict | None:
     try:
         message = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
 
 
-def _error_text(reply: dict) -> str | None:
+def _result(reply: dict, method: str) -> dict:
     error = reply.get("error")
-    if error is None:
-        return None
-    if isinstance(error, dict):
-        return str(error.get("message") or error)
-    return str(error)
+    if error is not None:
+        text = (error.get("message") or error) if isinstance(error, dict) else error
+        raise _NoAnswerError(f"answered {method} with an error: {text}")
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        raise _NoAnswerError(f"answered {method} with a malformed result: {result!r:.200}")
+    return result
 
 
 def _handshake(stdio: _Stdio) -> None:
@@ -104,17 +133,13 @@ def _handshake(stdio: _Stdio) -> None:
             },
         }
     )
-    error = _error_text(stdio.reply(1, "initialize"))
-    if error is not None:
-        raise _NoAnswerError(f"answered initialize with an error: {error}")
+    _result(stdio.reply(1, "initialize"), "initialize")
 
     stdio.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     stdio.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    reply = stdio.reply(2, "tools/list")
-    error = _error_text(reply)
-    if error is not None:
-        raise _NoAnswerError(f"answered tools/list with an error: {error}")
-    tools = (reply.get("result") or {}).get("tools") or []
+    tools = _result(stdio.reply(2, "tools/list"), "tools/list").get("tools")
+    if not isinstance(tools, list):
+        raise _NoAnswerError(f"answered tools/list with a malformed tool list: {tools!r:.200}")
     names = [t.get("name") for t in tools if isinstance(t, dict)]
     if SEARCH_TOOL not in names:
         raise _NoAnswerError(f"listed no {SEARCH_TOOL} tool (listed: {names})")
@@ -122,55 +147,57 @@ def _handshake(stdio: _Stdio) -> None:
 
 def _stop(proc: subprocess.Popen) -> None:
     # The MCP stdio shutdown sequence, applied to the whole process group so a
-    # wrapper's children cannot outlive the probe. Signalled before the leader
-    # is reaped, so the group id cannot have been reused yet.
+    # wrapper's children cannot outlive the probe. SIGKILL follows whatever the
+    # leader did, and the leader is reaped only afterwards, so the group id
+    # cannot have been reused in between.
     with contextlib.suppress(OSError):
         proc.stdin.close()
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            break
-        try:
-            proc.wait(timeout=_STOP_GRACE_S)
-            break
-        except subprocess.TimeoutExpired:
-            continue
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    _wait_unreaped(proc.pid, _STOP_GRACE_S)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
     proc.wait()
 
 
-def _tail(stderr) -> str:
-    stderr.seek(0, os.SEEK_END)
-    stderr.seek(max(0, stderr.tell() - _STDERR_TAIL_BYTES))
-    return " ".join(stderr.read().decode("utf-8", "replace").split())
+def _wait_unreaped(pid: int, timeout_s: float) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.01)
 
 
 def check(argv: list[str], *, env: dict[str, str], timeout_s: float) -> Answer:
     """Run ``initialize`` then ``tools/list``; reachable only if the search tool is offered."""
-    with tempfile.TemporaryFile() as stderr:
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+    except (OSError, ValueError) as exc:
+        return Answer(False, f"could not be started: {exc}")
+    with proc:
+        stdio = _Stdio(proc, timeout_s)
         try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=stderr,
-                env=env,
-                start_new_session=True,
-            )
-        except (OSError, ValueError) as exc:
-            return Answer(False, f"could not be started: {exc}")
-        try:
-            _handshake(_Stdio(proc, timeout_s))
-            failure = None
+            _handshake(stdio)
+            return Answer(True, "")
         except _NoAnswerError as exc:
-            failure = str(exc)
+            failure = exc
         finally:
             _stop(proc)
-        if failure is None:
-            return Answer(True, "")
-        if proc.returncode >= 0:
-            failure = f"{failure} (exit code {proc.returncode})"
-        tail = _tail(stderr)
-        if tail:
-            failure = f"{failure}; its stderr ends: {tail}"
-        return Answer(False, failure)
+        stdio.drain_stderr()
+    detail = str(failure)
+    if proc.returncode >= 0:
+        detail = f"{detail} (exit code {proc.returncode})"
+    tail = " ".join(stdio.stderr_tail.decode("utf-8", "replace").split())
+    if tail:
+        detail = f"{detail}; its stderr ends: {tail}"
+    return Answer(None if isinstance(failure, _TimeoutError) else False, detail)
