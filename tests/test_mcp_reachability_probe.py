@@ -86,10 +86,14 @@ for line in sys.stdin:
             sys.stdout.write("not json at all\n")
             send({"jsonrpc": "2.0", "method": "notifications/message",
                   "params": {"level": "info", "data": "starting"}})
+        if mode == "request-reusing-ids":
+            send({"jsonrpc": "2.0", "id": msg["id"], "method": "ping"})
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {
             "protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}},
             "serverInfo": {"name": "stub", "version": "0"}}})
     elif msg["method"] == "tools/list":
+        if mode == "request-reusing-ids":
+            send({"jsonrpc": "2.0", "id": msg["id"], "method": "ping"})
         result = {"tools": [] if mode == "no-search-tool" else TOOLS}
         if mode == "tools-result-list":
             result = TOOLS
@@ -220,6 +224,12 @@ def test_noise_and_notifications_before_the_reply_are_skipped(stub):
     assert answer.reachable, answer.detail
 
 
+def test_a_server_request_reusing_the_probe_s_id_is_not_taken_for_the_reply(stub):
+    # Each side numbers its own requests, so a server's ping may carry id 1 or 2.
+    answer = _check(stub("request-reusing-ids"))
+    assert answer.reachable, answer.detail
+
+
 def test_a_command_that_cannot_be_started_is_unreachable(tmp_path):
     answer = _check([str(tmp_path / "no-such-binary")])
     assert not answer.reachable
@@ -331,9 +341,17 @@ def test_an_unparseable_config_is_reported_once(tmp_path):
     assert [f["state"] for f in doc["findings"]] == [sp.UNKNOWN], doc["summary"]
 
 
+_ANSWERING = object()
+
+
 @pytest.mark.parametrize(
     "entry",
     [
+        # Claude Code skips an entry whose type it does not know, however good its command.
+        {"type": "stdoi", "command": _ANSWERING},
+        {"type": "STDIO", "command": _ANSWERING},
+        {"type": "sse-ide", "command": _ANSWERING},
+        {"type": None, "command": _ANSWERING},
         {"args": ["--flag"]},
         {"command": "", "args": ["--flag"]},
         {"command": 5, "args": ["--flag"]},
@@ -341,14 +359,17 @@ def test_an_unparseable_config_is_reported_once(tmp_path):
         "not an object",
     ],
 )
-def test_an_entry_claude_code_cannot_start_is_unreachable(tmp_path, entry):
+def test_an_entry_claude_code_cannot_start_is_unreachable(stub, tmp_path, entry):
+    if isinstance(entry, dict) and entry.get("command") is _ANSWERING:
+        entry = _entry(stub("ok"), type=entry["type"])
     proc, doc = _run_cli(tmp_path, entry)
     assert proc.returncode == sp.EXIT_UNREACHABLE, proc.stdout + proc.stderr
     assert doc["server_reachable"] is False
 
 
-def test_a_remote_transport_entry_is_not_live_checked(tmp_path):
-    proc, doc = _run_cli(tmp_path, {"type": "http", "url": "http://127.0.0.1:1/mcp"})
+@pytest.mark.parametrize("transport", ["http", "sse", "ws"])
+def test_a_remote_transport_entry_is_not_live_checked(tmp_path, transport):
+    proc, doc = _run_cli(tmp_path, {"type": transport, "url": "http://127.0.0.1:1/mcp"})
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert doc["server_reachable"] is None
 

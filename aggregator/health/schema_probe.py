@@ -1287,6 +1287,11 @@ def _mcp_probe():
     return mcp_probe
 
 
+# The URL transports Claude Code 2.1.334 accepts in ~/.claude.json; it skips every
+# other non-stdio type. A tuple, not a set: `type` may be an unhashable JSON value.
+_REMOTE_TRANSPORTS = ("http", "sse", "ws")
+
+
 def _liveness(
     env: dict[str, str], timeout_s: float, *, unreadable_config_reported: bool
 ) -> tuple[bool | None, Finding | None]:
@@ -1297,9 +1302,12 @@ def _liveness(
         return None, None
     if entry is _CONFIG_UNREADABLE:
         return None, None if unreadable_config_reported else _unreadable_config_finding(env)
-    if entry.get("type", "stdio") != "stdio":
+    transport = entry.get("type", "stdio")
+    if transport in _REMOTE_TRANSPORTS:
         # Nothing to start: Claude Code connects to a URL, and this check speaks stdio only.
         return None, None
+    if transport != "stdio":
+        return False, _unknown_transport_finding(transport)
     command = entry.get("command")
     if not isinstance(command, str) or not command:
         return False, _unstartable_finding(command)
@@ -1325,6 +1333,17 @@ def _unreadable_config_finding(env: dict[str, str]) -> Finding:
         "starts is unknown.",
         f"FIX: repair {config} — it must be valid JSON whose top-level "
         "mcpServers.aggregator names the server's `command`.",
+    )
+
+
+def _unknown_transport_finding(transport: object) -> Finding:
+    return Finding(
+        UNREACHABLE,
+        "AGGREGATOR MCP SERVER CANNOT BE STARTED: ~/.claude.json's "
+        f"mcpServers.aggregator has `type` {transport!r}, which Claude Code skips "
+        "as an unknown transport, so a session gets no aggregator_search_memory tool.",
+        'FIX: set its `type` to "stdio" (or drop it) for a `command` entry, or '
+        'to "http", "sse" or "ws" for a `url` entry.',
     )
 
 

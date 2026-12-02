@@ -65,7 +65,8 @@ class _Stdio:
             if sep:
                 self._buffer = rest
                 message = _parse(line)
-                if message is not None and message.get("id") == request_id:
+                # A server's own request may reuse our id; only a reply lacks "method".
+                if message is not None and message.get("id") == request_id and "method" not in message:
                     return message
                 continue
             self._buffer += self._read_stdout(method)
