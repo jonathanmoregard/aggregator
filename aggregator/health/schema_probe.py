@@ -101,6 +101,9 @@ STATES, AND WHY FOUR RATHER THAN A BOOLEAN
              needs NO reader at all — it is a two-quantity fact — so it is
              still reported when the reader is UNKNOWN.
 ``UNKNOWN``  some quantity could not be read.
+``UNREACHABLE`` the server ``mcpServers.aggregator`` starts did not complete
+             an MCP handshake offering the search tool (``mcp_probe.py``). Only
+             the CLI runs this check; the schema states above cannot see it.
 
 ``!=``, NOT ``<``, AND THAT IS THE READER'S OWN RULE. The gate in ``mcp.py``
 is ``version != SCHEMA_VERSION`` — ``_ensure_cache_ready``, which splits into
@@ -178,6 +181,7 @@ FINE = "fine"
 DEAD = "dead"
 WILL_ROT = "will-rot"
 UNKNOWN = "unknown"
+UNREACHABLE = "unreachable"
 
 # --- severities, which pick the headline the consumers print ----------------
 #
@@ -203,21 +207,24 @@ EXIT_FINE = 0
 EXIT_WILL_ROT = 10
 EXIT_DEAD = 20
 EXIT_UNKNOWN = 30
+EXIT_UNREACHABLE = 40
 
 _EXIT_CODES = {
     FINE: EXIT_FINE,
     WILL_ROT: EXIT_WILL_ROT,
     DEAD: EXIT_DEAD,
     UNKNOWN: EXIT_UNKNOWN,
+    UNREACHABLE: EXIT_UNREACHABLE,
 }
 
 # Worst-first. ``DEAD`` outranks ``UNKNOWN`` because it is strictly more
 # actionable — it names the two numbers and the fix — while ``UNKNOWN``
 # outranks ``WILL_ROT`` because a probe that could not measure must not be
 # reported as the milder, works-today state.
-_SEVERITY_ORDER = [DEAD, UNKNOWN, WILL_ROT, FINE]
+_SEVERITY_ORDER = [UNREACHABLE, DEAD, UNKNOWN, WILL_ROT, FINE]
 
 _SEVERITY_OF = {
+    UNREACHABLE: DOWN,
     DEAD: DOWN,
     UNKNOWN: DOWN,
     WILL_ROT: REDUCED,
@@ -271,6 +278,11 @@ _WRAPPER_EXEC = re.compile(r"^\s*exec\s+(?:-a\s+\S+\s+)?[\"']?([^\"'\s]+)", re.M
 # two deep in practice; the bound is here so a symlink or exec cycle reports
 # UNKNOWN instead of spinning.
 _MAX_WRAPPER_HOPS = 8
+
+# The SessionStart hook kills the probe at 5 s and then has no verdict to show;
+# this bound plus the server's stop grace stays under it. A warm handshake
+# through the production proxy measures 0.65-0.85 s.
+LIVE_TIMEOUT_S = 3.5
 
 
 class _ConfigFault:
@@ -351,6 +363,7 @@ class Verdict:
     cache_db: str | None = None
     reader_dir: str | None = None
     writer_bin: str | None = None
+    server_reachable: bool | None = None
 
     def exit_code(self) -> int:
         return _EXIT_CODES[self.state]
@@ -379,6 +392,7 @@ class Verdict:
             "cache_db": self.cache_db,
             "reader_dir": self.reader_dir,
             "writer_bin": self.writer_bin,
+            "server_reachable": self.server_reachable,
             "summary": self.explain(),
             "findings": [
                 {"state": f.state, "detail": f.detail, "remedy": f.remedy}
@@ -932,8 +946,13 @@ def probe(
     reader_dir: Path | None = None,
     writer_bin: Path | None = None,
     env: dict[str, str] | None = None,
+    live_timeout_s: float | None = None,
 ) -> Verdict:
-    """Read all three quantities and decide. The only place the rule lives."""
+    """Read all three quantities and decide. The only place the rule lives.
+
+    ``live_timeout_s`` also starts the configured MCP server and asks it for its
+    tools, bounded by that many seconds; ``None`` skips that check.
+    """
     env = os.environ if env is None else env
     cache_db = Path(cache_db) if cache_db is not None else resolve_cache_db(env)
     if reader_dir is None:
@@ -1228,6 +1247,12 @@ def probe(
                 )
             )
 
+    server_reachable = None
+    if live_timeout_s is not None:
+        server_reachable, finding = _liveness(env, live_timeout_s)
+        if finding is not None:
+            findings.append(finding)
+
     states = sorted({f.state for f in findings}) or [FINE]
     primary = next(s for s in _SEVERITY_ORDER if s in states or s == FINE)
     return Verdict(
@@ -1242,6 +1267,44 @@ def probe(
         cache_db=str(cache_db),
         reader_dir=str(reader_dir) if reader_dir is not None else None,
         writer_bin=str(writer_bin) if writer_bin is not None else None,
+        server_reachable=server_reachable,
+    )
+
+
+def _mcp_probe():
+    if __package__:
+        from . import mcp_probe
+    else:
+        # Run as a bare file, so this directory is sys.path[0].
+        import mcp_probe
+    return mcp_probe
+
+
+def _liveness(env: dict[str, str], timeout_s: float) -> tuple[bool | None, Finding | None]:
+    """Start the server the way Claude Code does: ``command`` + ``args``, ``env`` on top."""
+    entry = _claude_mcp_entry(env)
+    command = entry.get("command") if isinstance(entry, dict) else None
+    if not isinstance(command, str) or not command:
+        # No server configured, or a config the schema half already reports on.
+        return None, None
+    args = entry.get("args")
+    extra = entry.get("env")
+    argv = [command, *(str(a) for a in (args if isinstance(args, list) else []))]
+    server_env = {**env, **{k: str(v) for k, v in (extra if isinstance(extra, dict) else {}).items()}}
+
+    answer = _mcp_probe().check(argv, env=server_env, timeout_s=timeout_s)
+    if answer.reachable:
+        return True, None
+    return False, Finding(
+        UNREACHABLE,
+        "AGGREGATOR MCP SERVER IS UNREACHABLE: started the way ~/.claude.json's "
+        f"mcpServers.aggregator starts it ({' '.join(argv)}), it {answer.detail}. "
+        "A session gets no working aggregator_search_memory tool, whatever the "
+        "schema stamps say.",
+        "FIX: run that command by hand and read its stderr. When it is the "
+        "stdio bridge (AGGREGATOR_MCP_BACKEND_URL set), the backend it forwards "
+        "to is down — `systemctl --user status aggregator-mcp-backend`. Sessions "
+        "started while it was down need /mcp reconnect or a restart.",
     )
 
 
@@ -1253,8 +1316,9 @@ def main(argv: list[str] | None = None) -> int:
         prog="aggregator-schema-probe",
         description=(
             "Compare the aggregator cache's schema stamp against the MCP "
-            "reader's requirement and the packaged writer's version. Read-only: "
-            "never migrates, never runs the aggregator CLI."
+            "reader's requirement and the packaged writer's version, then start "
+            "the configured MCP server for a bounded handshake. Never migrates, "
+            "never runs the aggregator CLI."
         ),
     )
     parser.add_argument(
@@ -1267,7 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    verdict = probe()
+    verdict = probe(live_timeout_s=LIVE_TIMEOUT_S)
     if args.text:
         print(verdict.explain())
     else:
