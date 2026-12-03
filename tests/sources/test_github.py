@@ -796,15 +796,24 @@ def test_a_timed_out_gh_still_says_what_it_said():
     assert str(caught.value).endswith("gh: still waiting on api.github.com")
 
 
+def test_a_timeout_that_cuts_a_utf8_character_still_raises_the_gh_error():
+    # The kill can land mid-character; decoding must not raise in its place.
+    err = subprocess.TimeoutExpired(["gh"], 30, stderr=b"gh: caf\xc3")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(GhApiError) as caught:
+        _default_api_fetcher(_SEARCH)
+    assert "gh: caf" in str(caught.value)
+
+
 def test_gh_stderr_reaches_the_error_without_control_characters():
     # The message lands in the journal and a desktop notification; an escape
     # sequence from upstream must not reach either.
-    err = _gh_err("gh: \x1b[31mbad\x1b[0m \x07thing (HTTP 422)\n")
+    err = _gh_err("gh: \x1b[31mbad\x1b[0m \x07\x9b\x80thing (HTTP 422)\n")
     with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
          pytest.raises(GhApiError) as caught:
         _default_api_fetcher(_SEARCH)
     message = str(caught.value)
-    assert not any(ord(c) < 32 or ord(c) == 127 for c in message)
+    assert not any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in message)
     assert "bad" in message and "thing (HTTP 422)" in message
 
 
