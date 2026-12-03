@@ -121,3 +121,17 @@ def test_a_cleared_stop_lets_the_next_run_retry_again(monkeypatch):
     fn, calls = _flaky([TransientError("x")])
     assert retry.call_with_retry(fn, is_transient=_is_transient, what="t") == "ok"
     assert calls["n"] == 2
+
+
+def test_the_shipped_wait_is_the_interruptible_one():
+    # conftest stubs ``_sleep`` for every test, so only a fresh interpreter
+    # sees the production default. ``time.sleep`` there would pass every other
+    # test while SIGTERM silently stopped ending the backoff.
+    import subprocess
+    import sys
+
+    probe = (
+        "from aggregator.core import retry; "
+        "assert retry._sleep is retry._wait_unless_stopped, retry._sleep"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
