@@ -769,6 +769,14 @@ def test_the_error_carries_what_gh_said_not_just_its_exit_status():
     assert str(caught.value).endswith("gh: Validation Failed (HTTP 422)")
 
 
+def test_scope_fetch_error_carries_what_gh_said():
+    err = _gh_err("gh: Bad credentials (HTTP 401)\n")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(ScopeFetchError) as caught:
+        _default_scope_fetcher()
+    assert str(caught.value).endswith("gh: Bad credentials (HTTP 401)")
+
+
 def test_gh_stderr_in_the_error_is_bounded():
     err = _gh_err("gh: " + "x" * 5000)
     with patch("aggregator.sources.github.subprocess.run", side_effect=err), \

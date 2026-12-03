@@ -38,6 +38,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from aggregator.core import retry
 from aggregator.core.scrub_error import ScrubUnavailableError
 from aggregator.imports.ingest_state import (
     STALE_INPUTS,
@@ -1545,6 +1546,10 @@ def graceful_shutdown(
     def request_stop(*_: object) -> None:
         nonlocal stopped
         stopped = True
+        # The chunk loop reads ``stopped``; a sync source in a worker thread
+        # may instead be waiting out a backoff the flag cannot reach. Setting
+        # an Event is still "no work": it wakes that wait and nothing else.
+        retry.request_stop()
 
     try:
         loop = asyncio.get_running_loop()
@@ -1570,6 +1575,7 @@ def graceful_shutdown(
     try:
         yield lambda: stopped
     finally:
+        retry.clear_stop()
         for sig in installed:
             with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
                 loop.remove_signal_handler(sig)  # type: ignore[union-attr]

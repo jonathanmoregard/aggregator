@@ -317,6 +317,23 @@ def test_the_signal_handler_really_flips_the_flag():
     assert asyncio.run(scenario()) is True
 
 
+def test_the_signal_also_ends_retry_backoff():
+    """A source waiting out a rate limit sits in a worker thread the chunk
+    flag cannot reach; the same signal must cut that wait short, and leaving
+    the block must re-arm retries for the next run in this process."""
+    from aggregator.core import retry
+
+    async def scenario():
+        with graceful_shutdown():
+            assert retry.stop_requested() is False
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(0.05)
+            during = retry.stop_requested()
+        return during, retry.stop_requested()
+
+    assert asyncio.run(scenario()) == (True, False)
+
+
 # --- the chunk transaction ------------------------------------------------
 
 
