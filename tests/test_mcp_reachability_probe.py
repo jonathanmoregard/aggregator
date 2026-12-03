@@ -98,6 +98,8 @@ for line in sys.stdin:
         if mode == "request-reusing-ids":
             send({"jsonrpc": "2.0", "id": msg["id"], "method": "ping"})
         result = {"tools": [] if mode == "no-search-tool" else TOOLS}
+        if mode == "large-tools-list":
+            result = {"tools": [*TOOLS, {"name": "big", "description": "d" * 512 * 1024}]}
         if mode == "tools-result-list":
             result = TOOLS
         if mode == "tools-not-list":
@@ -214,6 +216,19 @@ def test_a_server_flooding_stdout_is_cut_off_at_the_deadline(stub, mode):
     assert time.monotonic() - start < 2.5
 
 
+def test_an_unended_stdout_frame_is_given_up_at_the_size_cap(stub):
+    start = time.monotonic()
+    answer = _check(stub("stdout-flood-raw"), timeout_s=5.0)
+    assert answer.reachable is False
+    assert "without ending a message" in answer.detail
+    assert time.monotonic() - start < 2.0
+
+
+def test_a_reply_spanning_many_reads_is_still_accepted(stub):
+    answer = _check(stub("large-tools-list"))
+    assert answer.reachable, answer.detail
+
+
 def test_server_stderr_is_drained_and_not_stored(stub, tmp_path):
     report = tmp_path / "stderr-size"
     answer = _check(stub("stderr-flood", str(report)), timeout_s=10.0)
@@ -235,8 +250,8 @@ def test_a_server_request_reusing_the_probe_s_id_is_not_taken_for_the_reply(stub
 
 def test_a_command_that_cannot_be_started_is_unreachable(tmp_path):
     answer = _check([str(tmp_path / "no-such-binary")])
-    assert not answer.reachable
-    assert "no-such-binary" in answer.detail
+    assert answer.reachable is False
+    assert "No such file or directory" in answer.detail
 
 
 def test_the_real_server_answers_the_probe(tmp_path):
@@ -334,6 +349,15 @@ def test_variable_references_are_expanded_as_claude_code_expands_them(stub, tmp_
         "args": ["val", "", "dflt", "${STUB_UNSET}", "${STUB_UNSET:-unterminated"],
         "env": {"STUB_E": "val", "STUB_D": "envdflt"},
     }
+
+
+def test_an_expanded_command_that_cannot_start_is_quoted_as_written(tmp_path):
+    entry = {"command": "${STUB_BIN}", "args": []}
+    missing = str(tmp_path / "s3cret-value" / "bin")
+    proc, doc = _run_cli(tmp_path, entry, extra_env={"STUB_BIN": missing})
+    assert proc.returncode == sp.EXIT_UNREACHABLE, proc.stdout + proc.stderr
+    assert "${STUB_BIN}" in doc["summary"]
+    assert "s3cret-value" not in proc.stdout
 
 
 def test_no_configured_server_means_no_live_check(tmp_path):

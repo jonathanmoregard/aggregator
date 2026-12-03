@@ -24,6 +24,8 @@ SEARCH_TOOL = "aggregator_search_memory"
 _PROTOCOL_VERSION = "2025-06-18"
 _STOP_GRACE_S = 0.5
 _STDERR_TAIL_BYTES = 400
+# The real server's largest message, tools/list, measured 15 KB.
+_MAX_FRAME_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,10 @@ class _Stdio:
                 if message is not None and message.get("id") == request_id and "method" not in message:
                     return message
                 continue
+            if len(self._buffer) > _MAX_FRAME_BYTES:
+                raise _NoAnswerError(
+                    f"sent over {_MAX_FRAME_BYTES} bytes without ending a message while answering {method}"
+                )
             self._buffer += self._read_stdout(method)
 
     def _read_stdout(self, method: str) -> bytes:
@@ -183,7 +189,10 @@ def check(argv: list[str], *, env: dict[str, str], timeout_s: float) -> Answer:
             env=env,
             start_new_session=True,
         )
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        # Not str(exc): its filename is the command after ${VAR} expansion.
+        return Answer(False, f"could not be started: {exc.strerror or type(exc).__name__}")
+    except ValueError as exc:
         return Answer(False, f"could not be started: {exc}")
     with proc:
         stdio = _Stdio(proc, timeout_s)
