@@ -61,6 +61,9 @@ if mode == "stderr-flood":
         fh.write(str(os.fstat(2).st_size))
 if mode == "needs-env" and (os.environ.get("STUB_TOKEN") != "t0k" or sys.argv[2:] != ["--flag"]):
     sys.exit(4)
+if mode == "record":
+    with open(sys.argv[2], "w") as fh:
+        json.dump({"args": sys.argv[3:], "env": {k: os.environ.get(k) for k in ("STUB_E", "STUB_D")}}, fh)
 
 def send(msg):
     sys.stdout.write(json.dumps(msg) + "\n")
@@ -254,7 +257,14 @@ def _home_with_server(home: Path, entry: object) -> Path:
     return home
 
 
-def _run_cli(tmp_path: Path, entry: object, *, cache: int = 6, reader_override: bool = True):
+def _run_cli(
+    tmp_path: Path,
+    entry: object,
+    *,
+    cache: int = 6,
+    reader_override: bool = True,
+    extra_env: dict[str, str] | None = None,
+):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("AGGREGATOR_READER_DIR", None)
@@ -263,6 +273,7 @@ def _run_cli(tmp_path: Path, entry: object, *, cache: int = 6, reader_override: 
             "HOME": str(_home_with_server(tmp_path / "home", entry)),
             "AGGREGATOR_CACHE_DB": str(_stamp_cache(tmp_path / "cache.db", cache)),
             "AGGREGATOR_WRITER_BIN": str(_fake_writer(tmp_path / "writer", 6)),
+            **(extra_env or {}),
         }
     )
     if reader_override:
@@ -303,6 +314,26 @@ def test_the_server_is_started_with_the_entry_s_args_and_env(stub, tmp_path):
     proc, doc = _run_cli(tmp_path, _entry(argv, env={"STUB_TOKEN": "t0k"}))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert doc["server_reachable"] is True
+
+
+def test_variable_references_are_expanded_as_claude_code_expands_them(stub, tmp_path):
+    # Observed from Claude Code 2.1.335 starting a ~/.claude.json entry: an empty
+    # variable counts as set, and an unresolvable reference is passed as written.
+    python, script, _ = stub("record")
+    record = tmp_path / "launch.json"
+    entry = {
+        "command": "${STUB_PYTHON}",
+        "args": [script, "record", "${STUB_OUT}", "${STUB_SET}", "${STUB_EMPTY:-dflt}",
+                 "${STUB_UNSET:-dflt}", "${STUB_UNSET}", "${STUB_UNSET:-unterminated"],
+        "env": {"STUB_E": "${STUB_SET}", "STUB_D": "${STUB_UNSET:-envdflt}"},
+    }
+    extra_env = {"STUB_PYTHON": python, "STUB_OUT": str(record), "STUB_SET": "val", "STUB_EMPTY": ""}
+    proc, doc = _run_cli(tmp_path, entry, extra_env=extra_env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(record.read_text()) == {
+        "args": ["val", "", "dflt", "${STUB_UNSET}", "${STUB_UNSET:-unterminated"],
+        "env": {"STUB_E": "val", "STUB_D": "envdflt"},
+    }
 
 
 def test_no_configured_server_means_no_live_check(tmp_path):

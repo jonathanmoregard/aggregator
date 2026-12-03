@@ -1315,13 +1315,30 @@ def _liveness(
     args = entry.get("args")
     extra = entry.get("env")
     argv = [command, *(str(a) for a in (args if isinstance(args, list) else []))]
-    server_env = {**env, **{k: str(v) for k, v in (extra if isinstance(extra, dict) else {}).items()}}
-    answer = _mcp_probe().check(argv, env=server_env, timeout_s=timeout_s)
+    extra = {k: _expand_references(str(v), env) for k, v in (extra if isinstance(extra, dict) else {}).items()}
+    # Findings quote argv as written, so an expanded secret never reaches the verdict.
+    launch = [_expand_references(a, env) for a in argv]
+    answer = _mcp_probe().check(launch, env={**env, **extra}, timeout_s=timeout_s)
     if answer.reachable:
         return True, None
     if answer.reachable is None:
         return None, _no_answer_in_time_finding(argv, answer.detail)
     return False, _unreachable_finding(argv, answer.detail)
+
+
+# Claude Code 2.1.335's rule for `command`, `args` and `env` values: an empty
+# variable counts as set, and a reference it cannot resolve stays as written.
+_VAR_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_references(value: str, env: dict[str, str]) -> str:
+    def resolve(match: re.Match[str]) -> str:
+        name, default = match.group(1), match.group(2)
+        if name in env:
+            return env[name]
+        return match.group(0) if default is None else default
+
+    return _VAR_REFERENCE.sub(resolve, value)
 
 
 def _unreadable_config_finding(env: dict[str, str]) -> Finding:
