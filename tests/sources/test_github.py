@@ -785,6 +785,29 @@ def test_gh_stderr_in_the_error_is_bounded():
     assert len(str(caught.value)) < 600
 
 
+def test_a_timed_out_gh_still_says_what_it_said():
+    # ``TimeoutExpired.stderr`` holds bytes even under ``text=True``.
+    err = subprocess.TimeoutExpired(
+        ["gh"], 30, stderr=b"gh: still waiting on api.github.com\n"
+    )
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(GhApiError) as caught:
+        _default_api_fetcher(_SEARCH)
+    assert str(caught.value).endswith("gh: still waiting on api.github.com")
+
+
+def test_gh_stderr_reaches_the_error_without_control_characters():
+    # The message lands in the journal and a desktop notification; an escape
+    # sequence from upstream must not reach either.
+    err = _gh_err("gh: \x1b[31mbad\x1b[0m \x07thing (HTTP 422)\n")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(GhApiError) as caught:
+        _default_api_fetcher(_SEARCH)
+    message = str(caught.value)
+    assert not any(ord(c) < 32 or ord(c) == 127 for c in message)
+    assert "bad" in message and "thing (HTTP 422)" in message
+
+
 def test_default_scope_fetcher_retries_a_transient_failure():
     ok = _fake_completed_process("HTTP/2 200\nX-Oauth-Scopes: public_repo\n\n{}")
     with patch(

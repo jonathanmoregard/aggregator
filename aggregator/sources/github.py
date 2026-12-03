@@ -143,6 +143,7 @@ RATE_LIMIT_DELAYS: tuple[float, ...] = (65.0, 120.0)
 #: How much of gh's stderr an error message carries. Enough for gh's one-line
 #: verdict ("gh: <message> (HTTP <status>)"), never a page of noise.
 _STDERR_LIMIT = 300
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _is_transient_gh_failure(exc: BaseException) -> bool:
@@ -175,11 +176,21 @@ def _gh_said(exc: BaseException) -> str:
     ``str(CalledProcessError)`` is only "returned non-zero exit status 1": the
     reason lives on stderr, and without it a failure in an unattended run
     cannot be diagnosed afterwards. gh puts its verdict on the last line.
+
+    ``TimeoutExpired.stderr`` is bytes even under ``text=True``, so bytes are
+    decoded. Control characters are dropped: the line ends up in the journal
+    and a desktop notification, and an escape sequence must reach neither.
     """
     stderr = getattr(exc, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
     if not isinstance(stderr, str):
         return ""
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    lines = [
+        clean
+        for line in stderr.splitlines()
+        if (clean := _CONTROL_CHARS.sub("", line).strip())
+    ]
     if not lines:
         return ""
     last = lines[-1]
