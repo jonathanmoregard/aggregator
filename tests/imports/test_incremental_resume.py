@@ -380,3 +380,35 @@ def test_every_chunk_is_committed_as_it_goes(store):
 
     drive(store, Watching("dropbox", corpus("dropbox", 35), since=None), marks=marks)
     assert seen == [10, 20, 30]
+
+
+def test_a_repeated_signal_does_not_touch_the_retry_lock_again(monkeypatch):
+    """On the ``signal.signal`` fallback the handler runs in the main thread
+    between bytecodes. A second signal landing inside ``Event.set()`` would
+    re-acquire its non-reentrant lock and deadlock; only the first signal
+    may reach the retry module."""
+    from aggregator.core import retry
+
+    calls: list[int] = []
+    monkeypatch.setattr(retry, "request_stop", lambda: calls.append(1))
+    with graceful_shutdown() as stop:  # no running loop: the fallback path
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+        handler(signal.SIGTERM, None)
+        assert stop() is True
+    assert calls == [1]
+
+
+def test_retry_is_re_armed_only_after_the_handlers_are_gone(monkeypatch):
+    """A signal during ``clear_stop()`` would run the handler inside the
+    Event's lock on the same thread. Restoring the handlers first closes that."""
+    from aggregator.core import retry
+
+    seen: list[object] = []
+    monkeypatch.setattr(
+        retry, "clear_stop", lambda: seen.append(signal.getsignal(signal.SIGTERM))
+    )
+    before = signal.getsignal(signal.SIGTERM)
+    with graceful_shutdown():
+        pass
+    assert seen == [before]
