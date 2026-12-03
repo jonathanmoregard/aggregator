@@ -113,22 +113,45 @@ def _has_write_scope(scopes: list[str]) -> bool:
 
 
 # What ``gh`` prints on stderr when the failure is the network or GitHub's
-# side rather than the request: a 5xx or 429 status, or a Go net/http
-# transport error (DNS, refused/reset connection, timeouts, truncated reads).
+# side rather than the request: a 5xx status, or a Go net/http transport error
+# (DNS, refused/reset connection, timeouts, truncated reads). These heal in
+# seconds, so they ride the short default schedule.
 _TRANSIENT_GH_STDERR = re.compile(
-    r"HTTP (5\d\d|429)\b"
+    r"HTTP 5\d\d\b"
     r"|no such host|connection (refused|reset)|i/o timeout|TLS handshake timeout"
     r"|context deadline exceeded|unexpected EOF|network is unreachable",
     re.IGNORECASE,
 )
 
+# GitHub's rate limits, primary and secondary. GitHub answers them with 403 as
+# often as 429, so the status alone cannot separate a rate limit from a real
+# permission refusal; the wording can. Every caller of the App installation
+# token (each Claude sandbox, every ``gh search``) draws on the same search
+# quota of 30 requests a minute, so this source can be limited by traffic that
+# is not its own. 2026-12-03: two consecutive runs lost the assignee query to
+# an unretried gh exit 1 while every other query and the token were fine.
+_RATE_LIMITED_GH_STDERR = re.compile(
+    r"HTTP 429\b|rate limit|abuse detection",
+    re.IGNORECASE,
+)
+
+#: Waits before each retry of a rate-limited call. The search window resets
+#: every minute and GitHub asks for at least a minute after a secondary limit,
+#: so the first wait covers one full window and the second a further two.
+RATE_LIMIT_DELAYS: tuple[float, ...] = (65.0, 120.0)
+
+#: How much of gh's stderr an error message carries. Enough for gh's one-line
+#: verdict ("gh: <message> (HTTP <status>)"), never a page of noise.
+_STDERR_LIMIT = 300
+
 
 def _is_transient_gh_failure(exc: BaseException) -> bool:
-    """Whether a failed ``gh`` call might succeed if simply run again.
+    """Whether a failed ``gh`` call might succeed if simply run again soon.
 
     A timeout is a hang on the wire. A non-zero exit is transient only when
     stderr names a server or transport fault; a 4xx, a missing ``gh``, or a
-    failure with no stderr to read is not retried.
+    failure with no stderr to read is not retried here. Rate limits are
+    retryable too, but on their own schedule: see ``_is_rate_limited``.
     """
     if isinstance(exc, subprocess.TimeoutExpired):
         return True
@@ -137,15 +160,57 @@ def _is_transient_gh_failure(exc: BaseException) -> bool:
     return False
 
 
-def _run_gh(argv: list[str], *, timeout: int) -> subprocess.CompletedProcess:
-    """Run one read-only ``gh`` call, retrying through transient failures."""
-    return call_with_retry(
-        lambda: subprocess.run(
-            argv, check=True, capture_output=True, text=True, timeout=timeout
-        ),
-        is_transient=_is_transient_gh_failure,
-        what=" ".join(argv),
+def _is_rate_limited(exc: BaseException) -> bool:
+    """Whether GitHub refused the call for its rate, not for its content."""
+    return (
+        isinstance(exc, subprocess.CalledProcessError)
+        and bool(exc.stderr)
+        and _RATE_LIMITED_GH_STDERR.search(exc.stderr) is not None
     )
+
+
+def _gh_said(exc: BaseException) -> str:
+    """The last line gh wrote to stderr, bounded; empty when there is none.
+
+    ``str(CalledProcessError)`` is only "returned non-zero exit status 1": the
+    reason lives on stderr, and without it a failure in an unattended run
+    cannot be diagnosed afterwards. gh puts its verdict on the last line.
+    """
+    stderr = getattr(exc, "stderr", None)
+    if not isinstance(stderr, str):
+        return ""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    last = lines[-1]
+    return last if len(last) <= _STDERR_LIMIT else last[:_STDERR_LIMIT] + "..."
+
+
+def _run_gh(argv: list[str], *, timeout: int) -> subprocess.CompletedProcess:
+    """Run one read-only ``gh`` call, retrying through transient failures.
+
+    Two schedules, nested: the inner one rides out a network or server blip
+    in seconds; the outer one waits out a rate limit in minutes.
+    """
+    what = " ".join(argv)
+
+    def attempt() -> subprocess.CompletedProcess:
+        return call_with_retry(
+            lambda: subprocess.run(
+                argv, check=True, capture_output=True, text=True, timeout=timeout
+            ),
+            is_transient=_is_transient_gh_failure,
+            what=what,
+        )
+
+    return call_with_retry(
+        attempt, is_transient=_is_rate_limited, what=what, delays=RATE_LIMIT_DELAYS
+    )
+
+
+def _gh_failure_message(what: str, exc: BaseException) -> str:
+    said = _gh_said(exc)
+    return f"{what} failed: {exc}" + (f": {said}" if said else "")
 
 
 def _default_scope_fetcher() -> list[str]:
@@ -163,8 +228,9 @@ def _default_scope_fetcher() -> list[str]:
         result = _run_gh(["gh", "api", "--method", "GET", "-i", "/rate_limit"], timeout=30)
         out = result.stdout
     except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
-        log.warning("gh api -i /rate_limit failed: %s", e)
-        raise ScopeFetchError(str(e)) from e
+        message = _gh_failure_message("gh api -i /rate_limit", e)
+        log.warning("%s", message)
+        raise ScopeFetchError(message) from e
     for line in out.splitlines():
         if line.lower().startswith("x-oauth-scopes:"):
             return _parse_scopes(line)
@@ -355,8 +421,9 @@ def _default_api_fetcher(path: str) -> list[dict]:
         FileNotFoundError,
         subprocess.TimeoutExpired,
     ) as e:
-        log.warning("gh api %s failed: %s", path, e)
-        raise GhApiError(f"gh api {path} failed: {e}") from e
+        message = _gh_failure_message(f"gh api {path}", e)
+        log.warning("%s", message)
+        raise GhApiError(message) from e
     items: list[dict] = []
     for lineno, line in enumerate(out.splitlines(), start=1):
         line = line.strip()

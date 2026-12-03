@@ -699,6 +699,84 @@ def test_default_api_fetcher_does_not_retry_a_permanent_failure(exc):
     assert run.call_count == 1
 
 
+@pytest.fixture
+def slept(monkeypatch):
+    """Record the retry schedule instead of sleeping through it."""
+    from aggregator.core import retry
+
+    waits: list[float] = []
+    monkeypatch.setattr(retry, "_sleep", waits.append)
+    return waits
+
+
+_SEARCH = "/search/issues?q=is:issue+assignee:jonathanmoregard"
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "gh: API rate limit exceeded for installation ID 12345. (HTTP 403)",
+        "gh: You have exceeded a secondary rate limit. Please wait a few minutes "
+        "before you try again. (HTTP 403)",
+        "gh: API rate limit exceeded (HTTP 429)",
+        "HTTP 429: Too Many Requests",
+    ],
+    ids=["primary-403", "secondary-403", "429-worded", "429-bare"],
+)
+def test_rate_limit_waits_out_the_search_window(stderr, slept):
+    # 2026-12-03: two consecutive runs lost the assignee query to a gh exit 1
+    # that was not retried. GitHub signals rate limits as 403 as well as 429,
+    # and search's window is a minute, so the 2s/8s blip schedule cannot ride
+    # one out: the wait must reach past the window.
+    from aggregator.sources.github import RATE_LIMIT_DELAYS
+
+    ok = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout='{"id": 1}\n', stderr="")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=[_gh_err(stderr), ok]) as run:
+        assert _default_api_fetcher(_SEARCH) == [{"id": 1}]
+    assert run.call_count == 2
+    assert slept == [RATE_LIMIT_DELAYS[0]]
+    assert RATE_LIMIT_DELAYS[0] >= 60
+
+
+def test_a_rate_limit_that_outlasts_the_schedule_names_itself(slept):
+    from aggregator.sources.github import RATE_LIMIT_DELAYS
+
+    err = _gh_err("gh: You have exceeded a secondary rate limit. (HTTP 403)\n")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err) as run, \
+         pytest.raises(GhApiError, match=r"secondary rate limit.*HTTP 403"):
+        _default_api_fetcher(_SEARCH)
+    assert run.call_count == len(RATE_LIMIT_DELAYS) + 1
+    assert slept == list(RATE_LIMIT_DELAYS)
+
+
+def test_a_403_that_is_not_a_rate_limit_is_not_retried(slept):
+    err = _gh_err("gh: Resource not accessible by integration (HTTP 403)")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err) as run, \
+         pytest.raises(GhApiError, match="Resource not accessible by integration"):
+        _default_api_fetcher(_SEARCH)
+    assert run.call_count == 1
+    assert slept == []
+
+
+def test_the_error_carries_what_gh_said_not_just_its_exit_status():
+    # The 2026-12-03 notification read "returned non-zero exit status 1" and
+    # nothing else: gh's stderr was captured and then dropped, so the cause
+    # could not be recovered after the fact.
+    err = _gh_err("some progress noise\ngh: Validation Failed (HTTP 422)\n\n")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(GhApiError) as caught:
+        _default_api_fetcher(_SEARCH)
+    assert str(caught.value).endswith("gh: Validation Failed (HTTP 422)")
+
+
+def test_gh_stderr_in_the_error_is_bounded():
+    err = _gh_err("gh: " + "x" * 5000)
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(GhApiError) as caught:
+        _default_api_fetcher(_SEARCH)
+    assert len(str(caught.value)) < 600
+
+
 def test_default_scope_fetcher_retries_a_transient_failure():
     ok = _fake_completed_process("HTTP/2 200\nX-Oauth-Scopes: public_repo\n\n{}")
     with patch(
