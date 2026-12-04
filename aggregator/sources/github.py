@@ -483,6 +483,22 @@ class GitHubSource:
         self._scope_fetcher = _scope_fetcher
         self._api_fetcher = _api_fetcher
         self._gh_token_fetcher = _gh_token_fetcher
+        # Queries the last ``iter_records`` pass could not fetch; see
+        # ``pass_incomplete``.
+        self._unfetched: list[str] = []
+
+    def pass_incomplete(self) -> str | None:
+        """Name the queries the last pass could not fetch, or ``None``.
+
+        A failed query's rows were never seen, so the newest row the other
+        queries returned is no high-water mark for them. The runner keeps the
+        mark where it was. See ``imports/port.SupportsIncompletePass``.
+        """
+        if not self._unfetched:
+            return None
+        return "query failed, its window was not fetched: " + ", ".join(
+            self._unfetched
+        )
 
     def token_status(self) -> TokenStatus:
         """Return a ``TokenStatus`` snapshot for the token this instance
@@ -650,12 +666,14 @@ class GitHubSource:
         still not aborting the ingest (per-item faults are collected by
         design, spec §Error handling).
         """
+        self._unfetched = []
         for kind, subkind, path in self._endpoints():
             scoped_path = self._apply_since(path, since)
             try:
                 rows = self._api_fetcher(scoped_path)
             except Exception as e:  # noqa: BLE001 -- degrade gracefully
                 log.warning("gh api %s failed during iter_records: %s", scoped_path, e)
+                self._unfetched.append(scoped_path)
                 if errors is not None:
                     errors.append(f"{scoped_path}: {e}")
                 continue

@@ -93,3 +93,84 @@ def test_cli_registry_registers_the_same_source():
     """Regression guard: the old per-source path keeps its source."""
     assert isinstance(_default_sources()["github"], GitHubSource)
     assert GitHubAdapter().name == _default_sources()["github"].name
+
+
+# -- a failed endpoint holds the watermark ---------------------------------
+
+
+def _ingest_once(tmp_path, api):
+    """One real pass: real Store, StoreSink, Watermarks and runner."""
+    from aggregator.core.store import Store
+    from aggregator.imports.ingest_state import PoisonLedger, Watermarks
+    from aggregator.imports.runner import run_imports
+    from aggregator.imports.store_sink import StoreSink
+
+    store = Store(tmp_path / "cache.db")
+    store.migrate()
+    marks = Watermarks(store)
+    adapter = GitHubAdapter(source=_source(api), since=marks.plan("github").since)
+    report = asyncio.run(
+        run_imports(
+            [adapter],
+            StoreSink(store),
+            batch_size=10,
+            watermarks=marks,
+            poison=PoisonLedger(store),
+        )
+    )
+    return store, marks, report.adapters["github"]
+
+
+def test_a_failed_endpoint_leaves_the_watermark_where_it_was(tmp_path):
+    """2026-12-03: one of four search queries failed and the mark still moved
+    to the newest row the other three returned. The failed query's window is
+    then outside the next run's ``updated:>=`` filter: those rows are never
+    fetched. The mark must stay put so the next run re-reads the window."""
+
+    def api(path: str) -> list[dict]:
+        if "assignee" in path:
+            raise RuntimeError("gh api: HTTP 403: API rate limit exceeded")
+        return [_PR_ROW] if "is:pr+author" in path else []
+
+    store, marks, report = _ingest_once(tmp_path, api)
+    try:
+        assert marks.plan("github").cursor_value is None
+        assert report.advanced_to is None
+        # What did arrive is still stored: partial ingest beats total loss.
+        assert store.count_by_source("github") == 1
+        # Still reported as an error, and the held mark is explained.
+        assert any("rate limit exceeded" in e for e in report.errors)
+        assert any("watermark" in n and "assignee" in n for n in report.notes)
+        # A held mark is not a failed source: no backoff for a partial pass.
+        assert marks.plan("github").consecutive_failures == 0
+    finally:
+        store.close()
+
+
+def test_a_clean_pass_still_advances_the_watermark(tmp_path):
+    def api(path: str) -> list[dict]:
+        return [_PR_ROW] if "is:pr+author" in path else []
+
+    store, marks, report = _ingest_once(tmp_path, api)
+    try:
+        assert report.errors == []
+        assert marks.plan("github").cursor_value is not None
+    finally:
+        store.close()
+
+
+def test_the_incomplete_mark_resets_on_the_next_pass():
+    """One failed pass must not hold the mark on every pass after it."""
+    calls = {"n": 0}
+
+    def api(path: str) -> list[dict]:
+        if "assignee" in path and calls["n"] == 0:
+            calls["n"] += 1
+            raise RuntimeError("gh api: HTTP 502")
+        return []
+
+    adapter = GitHubAdapter(source=_source(api))
+    asyncio.run(_drain(adapter))
+    assert adapter.pass_incomplete() is not None
+    asyncio.run(_drain(adapter))
+    assert adapter.pass_incomplete() is None

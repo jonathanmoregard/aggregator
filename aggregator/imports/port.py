@@ -598,6 +598,28 @@ def is_report_gating(adapter: object) -> bool:
 
 
 @runtime_checkable
+class SupportsIncompletePass(Protocol):
+    """Optional: did this pass leave part of its window unfetched?
+
+    ``drain_errors`` lines are strings, and most of them describe one item that
+    could not be read while the rest of the window was. Some describe a whole
+    slice of the window that never arrived: a GitHub search query that failed
+    while the other three answered. Advancing the mark to the newest row the
+    other slices returned then puts the missing slice behind the next run's
+    ``since`` filter, and it is never fetched. (2026-12-03: the assignee query
+    hit a rate limit and the mark moved anyway.)
+
+    Return a reason when the pass is incomplete, ``None`` when it is whole. The
+    runner reads it once the stream has ended and, on a reason, leaves the mark
+    where it was and notes why. It does NOT count as a failed run: the errors
+    the adapter drains already make the run non-zero, and a source that misses
+    one query must not be rested for it. Reset it at the start of every pass.
+    """
+
+    def pass_incomplete(self) -> str | None: ...
+
+
+@runtime_checkable
 class SupportsInputFreshness(Protocol):
     """Optional: when was the newest input this adapter reads last touched?
 

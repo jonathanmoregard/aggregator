@@ -412,3 +412,22 @@ def test_retry_is_re_armed_only_after_the_handlers_are_gone(monkeypatch):
     with graceful_shutdown():
         pass
     assert seen == [before]
+
+
+def test_an_adapter_that_cannot_say_whether_its_pass_was_whole_holds_the_mark(
+    store,
+):
+    """Unknown costs a re-read, never the records: a ``pass_incomplete`` that
+    raises is read as "incomplete", not as "whole"."""
+
+    class Unsure(WindowedAdapter):
+        def pass_incomplete(self):
+            raise RuntimeError("state lost")
+
+    marks = Watermarks(store)
+    report = drive(
+        store, Unsure("dropbox", corpus("dropbox", 3), since=None), marks=marks
+    )
+    assert marks.plan("dropbox").cursor_value is None
+    assert store.count_by_source("dropbox") == 3
+    assert any("pass_incomplete failed" in n for n in report.adapters["dropbox"].notes)

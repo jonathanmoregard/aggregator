@@ -244,6 +244,16 @@ class SyncSourceAdapter:
         if commit is not None:
             commit()
 
+    def pass_incomplete(self) -> str | None:
+        """Forward whether the wrapped source left part of its window unfetched.
+
+        Defined unconditionally, like ``commit_after_write``: a source without
+        the method fetches its window whole or raises, so it answers ``None``.
+        See ``imports/port.SupportsIncompletePass``.
+        """
+        incomplete = getattr(self._source, "pass_incomplete", None)
+        return incomplete() if incomplete is not None else None
+
     def drain_errors(self) -> list[str]:
         """Hand the source's per-item failures to the runner, then forget them.
 

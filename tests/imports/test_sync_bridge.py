@@ -272,3 +272,15 @@ def test_source_with_neither_iter_method_fails_loudly_at_construction():
 def test_name_can_be_overridden_for_registry_keys_that_differ_from_source_name():
     adapter = SyncSourceAdapter(FakeRecordSource([]), name="research-reports")
     assert adapter.name == "research-reports"
+
+
+def test_a_source_without_pass_incomplete_reports_a_whole_pass():
+    from aggregator.imports.sync_bridge import SyncSourceAdapter
+
+    class Plain:
+        name = "plain"
+
+        def iter_records(self, since):
+            return iter(())
+
+    assert SyncSourceAdapter(Plain()).pass_incomplete() is None
