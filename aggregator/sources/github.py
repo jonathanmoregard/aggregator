@@ -143,6 +143,15 @@ RATE_LIMIT_DELAYS: tuple[float, ...] = (65.0, 120.0)
 #: How much of gh's stderr an error message carries. Enough for gh's one-line
 #: verdict ("gh: <message> (HTTP <status>)"), never a page of noise.
 _STDERR_LIMIT = 300
+# GitHub search answers 200 with ``incomplete_results: true`` when it timed out
+# assembling the page, and the items it returns are then only part of the
+# window. ``.items[]`` alone would drop that flag and the mark would move past
+# rows nobody fetched. ``error`` makes gh exit 1 with this text on stderr, so the
+# query fails like any other and the runner holds the mark.
+INCOMPLETE_RESULTS = "GitHub search returned incomplete_results: true"
+_ITEMS_OR_FAIL = (
+    f'if .incomplete_results then error("{INCOMPLETE_RESULTS}") else .items[] end'
+)
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -423,7 +432,7 @@ def _default_api_fetcher(path: str) -> list[dict]:
     _validate_search_path(path)
     try:
         result = _run_gh(
-            ["gh", "api", "--method", "GET", "--paginate", "--jq", ".items[]", path],
+            ["gh", "api", "--method", "GET", "--paginate", "--jq", _ITEMS_OR_FAIL, path],
             timeout=120,
         )
         out = result.stdout
@@ -483,6 +492,22 @@ class GitHubSource:
         self._scope_fetcher = _scope_fetcher
         self._api_fetcher = _api_fetcher
         self._gh_token_fetcher = _gh_token_fetcher
+        # Queries the last ``iter_records`` pass could not fetch; see
+        # ``pass_incomplete``.
+        self._unfetched: list[str] = []
+
+    def pass_incomplete(self) -> str | None:
+        """Name the queries the last pass could not fetch, or ``None``.
+
+        A failed query's rows were never seen, so the newest row the other
+        queries returned is no high-water mark for them. The runner keeps the
+        mark where it was. See ``imports/port.SupportsIncompletePass``.
+        """
+        if not self._unfetched:
+            return None
+        return "query failed, its window was not fetched: " + ", ".join(
+            self._unfetched
+        )
 
     def token_status(self) -> TokenStatus:
         """Return a ``TokenStatus`` snapshot for the token this instance
@@ -650,12 +675,14 @@ class GitHubSource:
         still not aborting the ingest (per-item faults are collected by
         design, spec §Error handling).
         """
+        self._unfetched = []
         for kind, subkind, path in self._endpoints():
             scoped_path = self._apply_since(path, since)
             try:
                 rows = self._api_fetcher(scoped_path)
             except Exception as e:  # noqa: BLE001 -- degrade gracefully
                 log.warning("gh api %s failed during iter_records: %s", scoped_path, e)
+                self._unfetched.append(scoped_path)
                 if errors is not None:
                     errors.append(f"{scoped_path}: {e}")
                 continue

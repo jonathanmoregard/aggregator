@@ -58,6 +58,7 @@ from aggregator.imports.port import (
     ImportItem,
     ImportSink,
     SupportsCheckpoint,
+    SupportsIncompletePass,
     SupportsInputFreshness,
     SupportsNonFatalErrors,
     SupportsPermanentFaults,
@@ -534,6 +535,20 @@ async def _write_chunk(
     return counts
 
 
+def _pass_incomplete(adapter: ImportAdapter) -> str | None:
+    """The adapter's own word on whether its window arrived whole.
+
+    Read after the stream ends and before the mark is placed. An adapter that
+    cannot answer gets the answer that costs a re-read rather than records.
+    """
+    if not isinstance(adapter, SupportsIncompletePass):
+        return None
+    try:
+        return adapter.pass_incomplete()
+    except Exception as e:  # noqa: BLE001 -- unknown means hold the mark
+        return f"pass_incomplete failed ({type(e).__name__}: {e})"
+
+
 def _seconds(value: float) -> timedelta:
     return timedelta(seconds=value)
 
@@ -546,10 +561,11 @@ def _final_checkpoint(
     interrupted: bool,
     unplaceable: str | None,
     enabled: bool,
+    incomplete: str | None = None,
 ) -> Checkpoint | None:
     """Where this source's mark ends up, and — when it does not move — why.
 
-    FOUR REASONS THE MARK STAYS PUT, all of which still record a successful
+    FIVE REASONS THE MARK STAYS PUT, all of which still record a successful
     pass (stamping the run time and clearing the failure counter), because a
     pass that ran and simply had nothing to advance to is not a failure:
 
@@ -557,6 +573,9 @@ def _final_checkpoint(
       so there is nothing to advance and the report says FULL SCAN;
     * SIGTERM arrived, so the stream is incomplete and the maximum seen is not
       a high-water mark;
+    * the adapter says part of its window never arrived (``pass_incomplete``
+      — a GitHub query that failed while the others answered), so the maximum
+      seen describes only the slices that did;
     * an item carried no cursor timestamp at all, so there is no way to say
       what "past it" means and advancing would skip it forever;
     * the sink declined rows (``skipped``), so the mark would describe records
@@ -576,6 +595,11 @@ def _final_checkpoint(
             "shutdown requested mid-stream, so the watermark was left where it "
             "was; the next run re-reads this window and re-writing an unchanged "
             "row costs nothing"
+        )
+    elif incomplete is not None:
+        reason = (
+            f"{incomplete}; the watermark was left where it was so the next "
+            f"run re-reads this window"
         )
     elif unplaceable is not None:
         reason = (
@@ -727,6 +751,7 @@ async def _run_one(
                 interrupted=stop_requested,
                 unplaceable=unplaceable,
                 enabled=watermarks is not None,
+                incomplete=_pass_incomplete(adapter),
             )
         )
         wrote_everything = not stop_requested

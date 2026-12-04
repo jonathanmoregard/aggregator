@@ -427,3 +427,52 @@ def test_cli_surfaces_endpoint_errors_after_successful_ingest(
     combined = cap.out + cap.err
     # The endpoint error text should appear in the CLI output/stderr.
     assert "boom" in combined
+
+
+def test_rebuild_refuses_when_a_query_left_its_window_unfetched(
+    tmp_data_home, capsys
+):
+    """A rebuild REPLACES the source with what the scan returned. When one
+    GitHub query failed, its rows are missing from that scan, and the other
+    queries can return enough rows to pass the >20% shrink guard: the
+    rebuild then deletes every row only the failed query would have kept.
+    A scan the source itself calls incomplete must not authorize that."""
+    from aggregator.sources.github import GitHubSource
+
+    store = Store()
+    store.migrate()
+    _seed(store, 5)
+
+    def pr(n: int) -> dict:
+        return {
+            "number": n,
+            "title": f"pr {n}",
+            "body": "",
+            "state": "open",
+            "repository_url": "https://api.github.com/repos/jonathan/aggregator",
+            "html_url": f"https://github.com/jonathan/aggregator/pull/{n}",
+            "user": {"login": "jonathan"},
+            "created_at": "2026-08-01T10:00:00Z",
+            "updated_at": "2026-08-02T10:00:00Z",
+        }
+
+    def api(path: str) -> list[dict]:
+        if "assignee" in path:
+            raise RuntimeError("gh api: HTTP 403: API rate limit exceeded")
+        return [pr(n) for n in range(1, 6)] if "is:pr+author" in path else []
+
+    source = GitHubSource(
+        _scope_fetcher=lambda: ["public_repo"],
+        _api_fetcher=api,
+        _gh_token_fetcher=lambda: None,
+    )
+    rc = cli.main(
+        ["ingest", "github", "--rebuild"],
+        _store=store,
+        _sources={"github": source},
+    )
+    assert rc == 1
+    ids = {r.stable_id for r in store.query(QueryAST(source="github"))}
+    assert {f"github:seed-{i}" for i in range(5)} <= ids, "rebuild deleted rows"
+    err = capsys.readouterr().err
+    assert "refusing to rebuild github" in err and "assignee" in err

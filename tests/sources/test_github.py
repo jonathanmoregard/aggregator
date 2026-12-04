@@ -232,7 +232,10 @@ def test_default_api_fetcher_handles_multi_page_search_via_jsonl():
     # search-response objects reappear on multi-page results.
     cmd = run.call_args[0][0]
     assert "--jq" in cmd, f"fetcher must pass --jq to gh: got {cmd}"
-    assert ".items[]" in cmd, f"fetcher must extract .items[]: got {cmd}"
+    # The very filter the jq tests below exercise, not a lookalike.
+    from aggregator.sources.github import _ITEMS_OR_FAIL
+
+    assert cmd[cmd.index("--jq") + 1] == _ITEMS_OR_FAIL, f"got {cmd}"
 
 
 def test_default_api_fetcher_jsonl_tolerates_empty_output():
@@ -882,3 +885,54 @@ def test_validator_accepts_login_queries_and_rejects_foreign_paths():
     ):
         with pytest.raises(GhApiError):
             _validate_search_path(bad)
+
+
+# -- a search page GitHub could not finish is a failed query --------------
+
+
+def _run_search_filter(page: dict) -> subprocess.CompletedProcess:
+    import shutil
+
+    from aggregator.sources.github import _ITEMS_OR_FAIL
+
+    # Required, not skipped: a skip here lets the filter revert to ``.items[]``
+    # with the suite still green. The devShell and CI's ubuntu runner carry jq.
+    jq = shutil.which("jq")
+    assert jq is not None, "jq must be on PATH to test the gh search filter"
+    return subprocess.run(
+        [jq, "-c", _ITEMS_OR_FAIL],
+        input=json.dumps(page),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_search_filter_unwraps_a_complete_page():
+    done = _run_search_filter(
+        {"incomplete_results": False, "items": [{"id": 1}, {"id": 2}]}
+    )
+    assert done.returncode == 0
+    assert [json.loads(line)["id"] for line in done.stdout.splitlines()] == [1, 2]
+
+
+def test_the_search_filter_fails_a_page_github_could_not_finish():
+    """GitHub search answers 200 with ``incomplete_results: true`` when it
+    timed out; the items are then only part of the window. Unwrapping them as
+    if whole would let the watermark move past the rows it never returned."""
+    from aggregator.sources.github import INCOMPLETE_RESULTS
+
+    done = _run_search_filter({"incomplete_results": True, "items": [{"id": 1}]})
+    assert done.returncode != 0
+    assert INCOMPLETE_RESULTS in done.stderr
+    assert done.stdout == ""
+
+
+def test_an_incomplete_search_reaches_the_caller_as_a_failed_query():
+    from aggregator.sources.github import INCOMPLETE_RESULTS
+
+    err = _gh_err(f"error: {INCOMPLETE_RESULTS}\n")
+    with patch("aggregator.sources.github.subprocess.run", side_effect=err), \
+         pytest.raises(GhApiError) as caught:
+        _default_api_fetcher(_SEARCH)
+    assert str(caught.value).endswith(INCOMPLETE_RESULTS)
