@@ -11,6 +11,7 @@ stub ``_scope_fetcher`` / ``_api_fetcher`` seams.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 from aggregator.cli import _default_sources
 from aggregator.imports.github import GitHubAdapter
@@ -154,7 +155,35 @@ def test_a_clean_pass_still_advances_the_watermark(tmp_path):
     store, marks, report = _ingest_once(tmp_path, api)
     try:
         assert report.errors == []
-        assert marks.plan("github").cursor_value is not None
+        row_updated = datetime(2026, 8, 2, 10, 0, tzinfo=UTC)
+        assert marks.plan("github").cursor_value == row_updated
+        assert report.advanced_to == row_updated
+    finally:
+        store.close()
+
+
+def test_a_failed_endpoint_keeps_an_existing_watermark(tmp_path):
+    """Holding must mean "where it was", not "back to nothing": a cleared mark
+    would turn the next run into a full rescan of every PR and issue."""
+    from aggregator.core.store import Store
+    from aggregator.imports.ingest_state import Watermarks
+
+    earlier = datetime(2026, 7, 1, 9, 0, tzinfo=UTC)
+    seeded = Store(tmp_path / "cache.db")
+    seeded.migrate()
+    Watermarks(seeded).advance("github", earlier, rows=0)
+    seeded.close()
+
+    def api(path: str) -> list[dict]:
+        if "assignee" in path:
+            raise RuntimeError("gh api: HTTP 502")
+        return [_PR_ROW] if "is:pr+author" in path else []
+
+    store, marks, report = _ingest_once(tmp_path, api)
+    try:
+        assert marks.plan("github").cursor_value == earlier
+        assert report.advanced_to is None
+        assert store.count_by_source("github") == 1
     finally:
         store.close()
 

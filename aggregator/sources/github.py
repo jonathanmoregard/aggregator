@@ -143,6 +143,15 @@ RATE_LIMIT_DELAYS: tuple[float, ...] = (65.0, 120.0)
 #: How much of gh's stderr an error message carries. Enough for gh's one-line
 #: verdict ("gh: <message> (HTTP <status>)"), never a page of noise.
 _STDERR_LIMIT = 300
+# GitHub search answers 200 with ``incomplete_results: true`` when it timed out
+# assembling the page, and the items it returns are then only part of the
+# window. ``.items[]`` alone would drop that flag and the mark would move past
+# rows nobody fetched. ``error`` makes gh exit 1 with this text on stderr, so the
+# query fails like any other and the runner holds the mark.
+INCOMPLETE_RESULTS = "GitHub search returned incomplete_results: true"
+_ITEMS_OR_FAIL = (
+    f'if .incomplete_results then error("{INCOMPLETE_RESULTS}") else .items[] end'
+)
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -423,7 +432,7 @@ def _default_api_fetcher(path: str) -> list[dict]:
     _validate_search_path(path)
     try:
         result = _run_gh(
-            ["gh", "api", "--method", "GET", "--paginate", "--jq", ".items[]", path],
+            ["gh", "api", "--method", "GET", "--paginate", "--jq", _ITEMS_OR_FAIL, path],
             timeout=120,
         )
         out = result.stdout
