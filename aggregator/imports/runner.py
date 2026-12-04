@@ -38,6 +38,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from aggregator.core import retry
 from aggregator.core.scrub_error import ScrubUnavailableError
 from aggregator.imports.ingest_state import (
     STALE_INPUTS,
@@ -1544,7 +1545,16 @@ def graceful_shutdown(
 
     def request_stop(*_: object) -> None:
         nonlocal stopped
+        # Once only. On the ``signal.signal`` fallback this runs in the main
+        # thread between bytecodes, and a second signal landing inside
+        # ``Event.set()`` would re-acquire its non-reentrant lock: deadlock.
+        if stopped:
+            return
         stopped = True
+        # The chunk loop reads ``stopped``; a sync source in a worker thread
+        # may instead be waiting out a backoff the flag cannot reach. Setting
+        # an Event is still "no work": it wakes that wait and nothing else.
+        retry.request_stop()
 
     try:
         loop = asyncio.get_running_loop()
@@ -1576,6 +1586,10 @@ def graceful_shutdown(
         for sig, handler in previous.items():
             with contextlib.suppress(OSError, ValueError, TypeError):
                 signal.signal(sig, handler)  # type: ignore[arg-type]
+        # Re-arm retries for a later run in this process, and only now: with
+        # our handlers gone, none can run inside the Event's lock while
+        # ``clear_stop`` holds it.
+        retry.clear_stop()
 
 
 def _refuse_duplicate_names(adapters: Sequence[ImportAdapter]) -> None:
