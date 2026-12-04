@@ -232,8 +232,10 @@ def test_default_api_fetcher_handles_multi_page_search_via_jsonl():
     # search-response objects reappear on multi-page results.
     cmd = run.call_args[0][0]
     assert "--jq" in cmd, f"fetcher must pass --jq to gh: got {cmd}"
-    jq_filter = cmd[cmd.index("--jq") + 1]
-    assert ".items[]" in jq_filter, f"fetcher must extract .items[]: got {cmd}"
+    # The very filter the jq tests below exercise, not a lookalike.
+    from aggregator.sources.github import _ITEMS_OR_FAIL
+
+    assert cmd[cmd.index("--jq") + 1] == _ITEMS_OR_FAIL, f"got {cmd}"
 
 
 def test_default_api_fetcher_jsonl_tolerates_empty_output():
