@@ -893,9 +893,10 @@ def _run_search_filter(page: dict) -> subprocess.CompletedProcess:
 
     from aggregator.sources.github import _ITEMS_OR_FAIL
 
+    # Required, not skipped: a skip here lets the filter revert to ``.items[]``
+    # with the suite still green. The devShell and CI's ubuntu runner carry jq.
     jq = shutil.which("jq")
-    if jq is None:
-        pytest.skip("jq not on PATH")
+    assert jq is not None, "jq must be on PATH to test the gh search filter"
     return subprocess.run(
         [jq, "-c", _ITEMS_OR_FAIL],
         input=json.dumps(page),

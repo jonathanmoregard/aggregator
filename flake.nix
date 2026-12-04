@@ -79,6 +79,7 @@
               pkgs.sqlite
               pkgs.gitleaks
               pkgs.gh
+              pkgs.jq
             ];
           };
           packages.default = aggregatorPkg;
