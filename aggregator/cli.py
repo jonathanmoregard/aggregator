@@ -746,6 +746,9 @@ def _cmd_ingest_entities(
     obs_count = sum(1 for e in entities if isinstance(e, ObservationRow))
 
     if args.rebuild:
+        if (refusal := _incomplete_scan_refusal(args.source, src)) is not None:
+            print(refusal, file=sys.stderr)
+            return 1
         # Whether --rebuild is supported at all was settled by
         # ``_rebuild_refusal`` BEFORE the iterator ran — see there for why the
         # order matters.
@@ -815,6 +818,31 @@ def _cmd_ingest_entities(
     if errors or late is not None:
         return EXIT_COMPLETED_WITH_ERRORS
     return 0
+
+
+def _incomplete_scan_refusal(name: str, src: Any) -> str | None:
+    """Why a rebuild must not commit this scan, when the source says it is partial.
+
+    A rebuild REPLACES the source with what the scan returned. A GitHub query
+    that failed left its rows out of the scan, and the other queries can return
+    enough to pass the shrink guard: the rebuild then deletes every row only the
+    failed query would have kept. The source's own word that the scan was
+    incomplete (``imports/port.SupportsIncompletePass``) refuses it; a check
+    that raises refuses too, since unknown must not authorize a delete.
+    """
+    check = getattr(src, "pass_incomplete", None)
+    if not callable(check):
+        return None
+    try:
+        reason = check()
+    except Exception as e:  # noqa: BLE001 -- unknown refuses the delete
+        reason = f"pass_incomplete failed ({type(e).__name__}: {e})"
+    if reason is None:
+        return None
+    return (
+        f"ERROR: refusing to rebuild {name}: the scan was incomplete ({reason}); "
+        f"store left intact. Re-run once the source answers in full."
+    )
 
 
 def _rebuild_refusal(name: str, src: Any) -> str | None:
@@ -957,6 +985,9 @@ def _cmd_ingest(
         # for the source. Without --rebuild the plain upsert path is fine
         # (idempotent per stable_id; no destructive prior step).
         if args.rebuild:
+            if (refusal := _incomplete_scan_refusal(args.source, src)) is not None:
+                print(refusal, file=sys.stderr)
+                return 1
             # Round-3 HIGH: refuse a rebuild that would silently wipe rows.
             # Two overlapping conditions trip the refusal:
             #   (a) records is empty AND at least one endpoint reported an
