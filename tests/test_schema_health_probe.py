@@ -1487,8 +1487,10 @@ def test_the_script_resolves_the_reader_from_claude_json(tmp_path):
         env=env,
         timeout=30,
     )
-    assert proc.returncode == sp.EXIT_DEAD, proc.stderr
+    # The forged wrapper is not a server, so the live check outranks DEAD.
+    assert proc.returncode == sp.EXIT_UNREACHABLE, proc.stderr
     doc = json.loads(proc.stdout)
+    assert sp.DEAD in doc["states"]
     assert doc["reader_version"] == 6
     assert doc["cache_version"] == 5
     assert doc["reader_dir"] == str(
@@ -1514,6 +1516,7 @@ def _run_cli(tmp_path, *, cache, reader, writer):
     env = dict(os.environ)
     env.update(
         {
+            "HOME": str(tmp_path / "home"),
             "AGGREGATOR_CACHE_DB": str(cache_db),
             "AGGREGATOR_READER_DIR": str(_fake_tree(tmp_path / "reader", reader)),
             "AGGREGATOR_WRITER_BIN": str(_fake_writer(tmp_path / "writer", writer)),
@@ -1620,6 +1623,7 @@ def test_main_returns_the_exit_code_a_console_script_needs(tmp_path, capsys, mon
     and is exactly the shape of the original incident: exit 0, every time,
     while recall was dead.
     """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("AGGREGATOR_CACHE_DB", str(_stamp_cache(tmp_path / "cache.db", 5)))
     monkeypatch.setenv("AGGREGATOR_READER_DIR", str(_fake_tree(tmp_path / "reader", 6)))
     monkeypatch.setenv(

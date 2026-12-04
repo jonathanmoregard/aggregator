@@ -101,6 +101,11 @@ STATES, AND WHY FOUR RATHER THAN A BOOLEAN
              needs NO reader at all — it is a two-quantity fact — so it is
              still reported when the reader is UNKNOWN.
 ``UNKNOWN``  some quantity could not be read.
+``UNREACHABLE`` the server ``mcpServers.aggregator`` starts definitely failed
+             an MCP handshake offering the search tool (``mcp_probe.py``): an
+             error reply, a crash, no search tool, or no command to start. No
+             answer before the deadline is ``UNKNOWN`` instead. Only the CLI
+             runs this check; the schema states above cannot see it.
 
 ``!=``, NOT ``<``, AND THAT IS THE READER'S OWN RULE. The gate in ``mcp.py``
 is ``version != SCHEMA_VERSION`` — ``_ensure_cache_ready``, which splits into
@@ -178,6 +183,7 @@ FINE = "fine"
 DEAD = "dead"
 WILL_ROT = "will-rot"
 UNKNOWN = "unknown"
+UNREACHABLE = "unreachable"
 
 # --- severities, which pick the headline the consumers print ----------------
 #
@@ -203,21 +209,24 @@ EXIT_FINE = 0
 EXIT_WILL_ROT = 10
 EXIT_DEAD = 20
 EXIT_UNKNOWN = 30
+EXIT_UNREACHABLE = 40
 
 _EXIT_CODES = {
     FINE: EXIT_FINE,
     WILL_ROT: EXIT_WILL_ROT,
     DEAD: EXIT_DEAD,
     UNKNOWN: EXIT_UNKNOWN,
+    UNREACHABLE: EXIT_UNREACHABLE,
 }
 
 # Worst-first. ``DEAD`` outranks ``UNKNOWN`` because it is strictly more
 # actionable — it names the two numbers and the fix — while ``UNKNOWN``
 # outranks ``WILL_ROT`` because a probe that could not measure must not be
 # reported as the milder, works-today state.
-_SEVERITY_ORDER = [DEAD, UNKNOWN, WILL_ROT, FINE]
+_SEVERITY_ORDER = [UNREACHABLE, DEAD, UNKNOWN, WILL_ROT, FINE]
 
 _SEVERITY_OF = {
+    UNREACHABLE: DOWN,
     DEAD: DOWN,
     UNKNOWN: DOWN,
     WILL_ROT: REDUCED,
@@ -271,6 +280,12 @@ _WRAPPER_EXEC = re.compile(r"^\s*exec\s+(?:-a\s+\S+\s+)?[\"']?([^\"'\s]+)", re.M
 # two deep in practice; the bound is here so a symlink or exec cycle reports
 # UNKNOWN instead of spinning.
 _MAX_WRAPPER_HOPS = 8
+
+# The SessionStart hook kills the probe at 5 s and then has no verdict to show;
+# this bound plus the server's stop grace stays under it. A handshake through
+# the production proxy measures 0.7-0.95 s warm but up to 4.0 s cold with every
+# core busy, so running out of this bound is UNKNOWN, never UNREACHABLE.
+LIVE_TIMEOUT_S = 3.5
 
 
 class _ConfigFault:
@@ -351,6 +366,7 @@ class Verdict:
     cache_db: str | None = None
     reader_dir: str | None = None
     writer_bin: str | None = None
+    server_reachable: bool | None = None
 
     def exit_code(self) -> int:
         return _EXIT_CODES[self.state]
@@ -379,6 +395,7 @@ class Verdict:
             "cache_db": self.cache_db,
             "reader_dir": self.reader_dir,
             "writer_bin": self.writer_bin,
+            "server_reachable": self.server_reachable,
             "summary": self.explain(),
             "findings": [
                 {"state": f.state, "detail": f.detail, "remedy": f.remedy}
@@ -932,8 +949,13 @@ def probe(
     reader_dir: Path | None = None,
     writer_bin: Path | None = None,
     env: dict[str, str] | None = None,
+    live_timeout_s: float | None = None,
 ) -> Verdict:
-    """Read all three quantities and decide. The only place the rule lives."""
+    """Read all three quantities and decide. The only place the rule lives.
+
+    ``live_timeout_s`` also starts the configured MCP server and asks it for its
+    tools, bounded by that many seconds; ``None`` skips that check.
+    """
     env = os.environ if env is None else env
     cache_db = Path(cache_db) if cache_db is not None else resolve_cache_db(env)
     if reader_dir is None:
@@ -946,6 +968,7 @@ def probe(
     writer_version = read_writer_version(writer_bin)
 
     findings: list[Finding] = []
+    unreadable_config_reported = False
     # One number for every remedy below. See ``_forward_target``: computed
     # pairwise against the reader alone, a three-way skew produced advice
     # that undid itself.
@@ -992,6 +1015,7 @@ def probe(
                 )
             )
         elif entry is _CONFIG_UNREADABLE:
+            unreadable_config_reported = True
             findings.append(
                 Finding(
                     UNKNOWN,
@@ -1228,6 +1252,14 @@ def probe(
                 )
             )
 
+    server_reachable = None
+    if live_timeout_s is not None:
+        server_reachable, finding = _liveness(
+            env, live_timeout_s, unreadable_config_reported=unreadable_config_reported
+        )
+        if finding is not None:
+            findings.append(finding)
+
     states = sorted({f.state for f in findings}) or [FINE]
     primary = next(s for s in _SEVERITY_ORDER if s in states or s == FINE)
     return Verdict(
@@ -1242,19 +1274,142 @@ def probe(
         cache_db=str(cache_db),
         reader_dir=str(reader_dir) if reader_dir is not None else None,
         writer_bin=str(writer_bin) if writer_bin is not None else None,
+        server_reachable=server_reachable,
     )
 
 
-# --- entry point ------------------------------------------------------------
+def _mcp_probe():
+    if __package__:
+        from . import mcp_probe
+    else:
+        # Run as a bare file, so this directory is sys.path[0].
+        import mcp_probe
+    return mcp_probe
 
+
+# The URL transports Claude Code 2.1.334 accepts in ~/.claude.json; it skips every
+# other non-stdio type. A tuple, not a set: `type` may be an unhashable JSON value.
+_REMOTE_TRANSPORTS = ("http", "sse", "ws")
+
+
+def _liveness(
+    env: dict[str, str], timeout_s: float, *, unreadable_config_reported: bool
+) -> tuple[bool | None, Finding | None]:
+    """Start the server the way Claude Code does: ``command`` + ``args``, ``env`` on top."""
+    entry = _claude_mcp_entry(env)
+    if entry is None or entry is _CONFIG_TOO_LARGE:
+        # Nothing configured; or a valid file whose remedy, AGGREGATOR_READER_DIR, skips it.
+        return None, None
+    if entry is _CONFIG_UNREADABLE:
+        return None, None if unreadable_config_reported else _unreadable_config_finding(env)
+    transport = entry.get("type", "stdio")
+    if transport in _REMOTE_TRANSPORTS:
+        # Nothing to start: Claude Code connects to a URL, and this check speaks stdio only.
+        return None, None
+    if transport != "stdio":
+        return False, _unknown_transport_finding(transport)
+    command = entry.get("command")
+    if not isinstance(command, str) or not command:
+        return False, _unstartable_finding(command)
+
+    args = entry.get("args")
+    extra = entry.get("env")
+    argv = [command, *(str(a) for a in (args if isinstance(args, list) else []))]
+    extra = {k: _expand_references(str(v), env) for k, v in (extra if isinstance(extra, dict) else {}).items()}
+    # Findings quote argv as written, so an expanded secret never reaches the verdict.
+    launch = [_expand_references(a, env) for a in argv]
+    answer = _mcp_probe().check(launch, env={**env, **extra}, timeout_s=timeout_s)
+    if answer.reachable:
+        return True, None
+    if answer.reachable is None:
+        return None, _no_answer_in_time_finding(argv, answer.detail)
+    return False, _unreachable_finding(argv, answer.detail)
+
+
+# Claude Code 2.1.335's rule for `command`, `args` and `env` values: an empty
+# variable counts as set, and a reference it cannot resolve stays as written.
+_VAR_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_references(value: str, env: dict[str, str]) -> str:
+    def resolve(match: re.Match[str]) -> str:
+        name, default = match.group(1), match.group(2)
+        if name in env:
+            return env[name]
+        return match.group(0) if default is None else default
+
+    return _VAR_REFERENCE.sub(resolve, value)
+
+
+def _unreadable_config_finding(env: dict[str, str]) -> Finding:
+    config = _claude_config_path(env)
+    return Finding(
+        UNKNOWN,
+        "whether the aggregator MCP server answers CANNOT BE CHECKED: "
+        f"{config} exists but could not be parsed, so which server Claude Code "
+        "starts is unknown.",
+        f"FIX: repair {config} — it must be valid JSON whose top-level "
+        "mcpServers.aggregator names the server's `command`.",
+    )
+
+
+def _unknown_transport_finding(transport: object) -> Finding:
+    return Finding(
+        UNREACHABLE,
+        "AGGREGATOR MCP SERVER CANNOT BE STARTED: ~/.claude.json's "
+        f"mcpServers.aggregator has `type` {transport!r}, which Claude Code skips "
+        "as an unknown transport, so a session gets no aggregator_search_memory tool.",
+        'FIX: set its `type` to "stdio" (or drop it) for a `command` entry, or '
+        'to "http", "sse" or "ws" for a `url` entry.',
+    )
+
+
+def _unstartable_finding(command: object) -> Finding:
+    return Finding(
+        UNREACHABLE,
+        "AGGREGATOR MCP SERVER CANNOT BE STARTED: ~/.claude.json's "
+        f"mcpServers.aggregator has no usable `command` (found {command!r}), so "
+        "Claude Code has nothing to run and a session gets no "
+        "aggregator_search_memory tool.",
+        "FIX: set its `command` to the aggregator-mcp binary, or to `uv` for a "
+        "`run --directory <checkout> aggregator-mcp` entry.",
+    )
+
+
+def _no_answer_in_time_finding(argv: list[str], detail: str) -> Finding:
+    return Finding(
+        UNKNOWN,
+        "whether the aggregator MCP server answers is UNVERIFIED: started the "
+        "way ~/.claude.json's mcpServers.aggregator starts it "
+        f"({' '.join(argv)}), it {detail}. A cold or heavily loaded host can "
+        "be that slow, so this alone is not proof of an outage.",
+        "FIX: if it repeats on an idle machine, run that command by hand and "
+        "read its stderr; for the stdio bridge, also check "
+        "`systemctl --user status aggregator-mcp-backend`.",
+    )
+
+
+def _unreachable_finding(argv: list[str], detail: str) -> Finding:
+    return Finding(
+        UNREACHABLE,
+        "AGGREGATOR MCP SERVER IS UNREACHABLE: started the way ~/.claude.json's "
+        f"mcpServers.aggregator starts it ({' '.join(argv)}), it {detail}. "
+        "A session gets no working aggregator_search_memory tool, whatever the "
+        "schema stamps say.",
+        "FIX: run that command by hand and read its stderr. When it is the "
+        "stdio bridge (AGGREGATOR_MCP_BACKEND_URL set), the backend it forwards "
+        "to is down — `systemctl --user status aggregator-mcp-backend`. Sessions "
+        "started while it was down need /mcp reconnect or a restart.",
+    )
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aggregator-schema-probe",
         description=(
             "Compare the aggregator cache's schema stamp against the MCP "
-            "reader's requirement and the packaged writer's version. Read-only: "
-            "never migrates, never runs the aggregator CLI."
+            "reader's requirement and the packaged writer's version, then start "
+            "the configured MCP server for a bounded handshake. Never migrates, "
+            "never runs the aggregator CLI."
         ),
     )
     parser.add_argument(
@@ -1267,7 +1422,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    verdict = probe()
+    verdict = probe(live_timeout_s=LIVE_TIMEOUT_S)
     if args.text:
         print(verdict.explain())
     else:
